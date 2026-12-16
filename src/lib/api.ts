@@ -1,0 +1,377 @@
+import type {
+  ActivityLog,
+  AppNotification,
+  Category,
+  DashboardKPIs,
+  Department,
+  EmployeeStats,
+  HeatmapDay,
+  PerformanceChartPoint,
+  RecurringRule,
+  TaskComment,
+  TaskPriority,
+  TaskStatus,
+  TaskView,
+  ThemePreference,
+  UserProfile,
+  UserRole,
+  WorkspaceSettings,
+} from '../types/workhub';
+
+let authToken: string | null = null;
+
+export function setAuthToken(token: string | null) {
+  authToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  headers.set('X-Requested-With', 'WorkHub');
+  if (authToken) {
+    headers.set('Authorization', `Bearer ${authToken}`);
+  }
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    if (contentType.includes('application/json')) {
+      const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (errData?.error) message = errData.error;
+    }
+    throw new Error(message);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getBootstrapStatus: () => request<{ needsSetup: boolean }>('/api/auth/bootstrap-status'),
+
+  setupManager: (payload: {
+    fullName: string;
+    username: string;
+    password: string;
+    workspaceName?: string;
+  }) =>
+    request<{ user: UserProfile; token: string }>('/api/auth/setup-manager', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  login: (username: string, password: string) =>
+    request<{ user: UserProfile; token: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  logout: () => request<{ success: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  me: () => request<{ user: UserProfile }>('/api/auth/me'),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ success: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  getMeta: () =>
+    request<{
+      departments: Department[];
+      categories: Category[];
+      settings: WorkspaceSettings;
+      users: UserProfile[];
+    }>('/api/meta'),
+
+  updateSettings: (payload: Partial<WorkspaceSettings>) =>
+    request<{ settings: WorkspaceSettings }>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePreferences: (payload: { themePreference?: ThemePreference; notificationsEnabled?: boolean }) =>
+    request<{ user: UserProfile }>('/api/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  createCategory: (name: string, color: string) =>
+    request<{ category: Category }>('/api/categories', {
+      method: 'POST',
+      body: JSON.stringify({ name, color }),
+    }),
+
+  updateCategory: (categoryId: string, payload: Partial<Category>) =>
+    request<{ category: Category }>(`/api/categories/${categoryId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  createDepartment: (name: string) =>
+    request<{ department: Department }>('/api/departments', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  updateDepartment: (departmentId: string, payload: Partial<Department>) =>
+    request<{ department: Department }>(`/api/departments/${departmentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  getEmployees: () => request<{ employees: EmployeeStats[] }>('/api/employees'),
+
+  createEmployee: (payload: {
+    fullName: string;
+    username: string;
+    password: string;
+    departmentId: string;
+    role: UserRole;
+    isActive: boolean;
+  }) =>
+    request<{ employee: UserProfile }>('/api/employees', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateEmployee: (
+    userId: string,
+    payload: Partial<{
+      fullName: string;
+      username: string;
+      departmentId: string;
+      role: UserRole;
+      isActive: boolean;
+    }>
+  ) =>
+    request<{ employee: UserProfile }>(`/api/employees/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  resetEmployeePassword: (userId: string, newPassword: string) =>
+    request<{ success: boolean }>(`/api/employees/${userId}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
+
+  reassignEmployeeTasks: (userId: string, toUserId: string) =>
+    request<{ reassignedCount: number }>(`/api/employees/${userId}/reassign-tasks`, {
+      method: 'POST',
+      body: JSON.stringify({ toUserId }),
+    }),
+
+  getEmployeeProfile: (userId: string) =>
+    request<{ employee: EmployeeStats; tasks: TaskView[] }>(`/api/employees/${userId}/profile`),
+
+  getDashboard: (params: Record<string, string | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v) qs.set(k, v);
+    });
+    return request<{
+      kpis: DashboardKPIs;
+      chart: PerformanceChartPoint[];
+      heatmap: HeatmapDay[];
+      recentTasks: TaskView[];
+      recentActivity: ActivityLog[];
+      todayDate: string;
+    }>(`/api/dashboard?${qs.toString()}`);
+  },
+
+  getTasks: (params: Record<string, string | boolean | undefined> = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== '' && v !== false) qs.set(k, String(v));
+    });
+    return request<{ tasks: TaskView[] }>(`/api/tasks?${qs.toString()}`);
+  },
+
+  createTask: (payload: {
+    title: string;
+    description: string;
+    assignedTo: string;
+    categoryId: string;
+    priority: TaskPriority;
+    startDate: string;
+    dueDate: string;
+    taskType: 'ONE_TIME' | 'RECURRING';
+    frequency?: string;
+    weekdays?: number[];
+    monthlyDay?: number;
+    customIntervalDays?: number;
+    endDate?: string;
+    isLocked?: boolean;
+  }) =>
+    request<{ task: TaskView; rule?: RecurringRule }>('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTask: (
+    taskId: string,
+    payload: Partial<{
+      title: string;
+      description: string;
+      assignedTo: string;
+      categoryId: string;
+      priority: TaskPriority;
+      startDate: string;
+      dueDate: string;
+      status: TaskStatus;
+      isLocked: boolean;
+    }>
+  ) =>
+    request<{ task: TaskView; nextRecurringTask: TaskView | null }>(`/api/tasks/${taskId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  bulkActionTasks: (payload: {
+    taskIds: string[];
+    action: 'ASSIGN' | 'PRIORITY' | 'STATUS' | 'LOCK' | 'UNLOCK';
+    assignedTo?: string;
+    priority?: TaskPriority;
+    status?: TaskStatus;
+  }) =>
+    request<{ updatedCount: number }>('/api/tasks/bulk-action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTask: (taskId: string) =>
+    request<{ success: boolean }>(`/api/tasks/${taskId}`, { method: 'DELETE' }),
+
+  getTaskDetails: (taskId: string) =>
+    request<{
+      task: TaskView;
+      comments: TaskComment[];
+      activity: ActivityLog[];
+      rule: RecurringRule | null;
+    }>(`/api/tasks/${taskId}/details`),
+
+  addTaskComment: (taskId: string, message: string) =>
+    request<{ comment: TaskComment }>(`/api/tasks/${taskId}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
+
+  getRecurringRules: () =>
+    request<{
+      rules: Array<
+        RecurringRule & {
+          assignedToName: string;
+          categoryName: string;
+          currentOpenDueDate: string | null;
+          currentCarriedForwardCount: number;
+        }
+      >;
+    }>('/api/recurring-rules'),
+
+  createRecurringRule: (payload: {
+    title: string;
+    description: string;
+    assignedTo: string;
+    priority: TaskPriority;
+    categoryId: string;
+    frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
+    weekdays?: number[];
+    monthlyDay?: number;
+    customIntervalDays?: number;
+    startDate: string;
+    endDate?: string;
+    isLocked: boolean;
+  }) =>
+    request<{ rule: RecurringRule }>('/api/recurring-rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateRecurringRule: (ruleId: string, payload: Partial<RecurringRule>) =>
+    request<{ rule: RecurringRule }>(`/api/recurring-rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteRecurringRule: (ruleId: string) =>
+    request<{ success: boolean }>(`/api/recurring-rules/${ruleId}`, { method: 'DELETE' }),
+
+  runRollover: (simulateDate?: string) =>
+    request<{ shiftedCount: number; spawnedCount: number; overdueNotifiedCount: number }>(
+      '/api/recurring-rules/run-rollover',
+      {
+        method: 'POST',
+        body: JSON.stringify(simulateDate ? { simulateDate } : {}),
+      }
+    ),
+
+  getNotifications: () =>
+    request<{ notifications: AppNotification[]; unreadCount: number }>('/api/notifications'),
+
+  markNotificationRead: (id: string) =>
+    request<{ success: boolean }>(`/api/notifications/${id}/read`, { method: 'POST' }),
+
+  markAllNotificationsRead: () =>
+    request<{ success: boolean }>('/api/notifications/read-all', { method: 'POST' }),
+
+  getMis: (params: Record<string, string | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v) qs.set(k, v);
+    });
+    return request<{
+      kpis: DashboardKPIs;
+      employees: EmployeeStats[];
+      trends: {
+        daily: PerformanceChartPoint[];
+        weekly: PerformanceChartPoint[];
+        monthly: PerformanceChartPoint[];
+      };
+      overdueTasks: TaskView[];
+      recurringTasks: TaskView[];
+      totalFilteredTasks: number;
+    }>(`/api/mis?${qs.toString()}`);
+  },
+
+  getActivityLogs: () => request<{ logs: ActivityLog[] }>('/api/activity-logs'),
+
+  downloadReport: async (params: Record<string, string | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v) qs.set(k, v);
+    });
+    const headers = new Headers();
+    if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+    const res = await fetch(`/api/reports/export?${qs.toString()}`, {
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      throw new Error('Failed to export report.');
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('content-disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || `workhub-report.${params.format || 'xlsx'}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+};

@@ -1,0 +1,1610 @@
+import crypto from 'node:crypto';
+import cookieParser from 'cookie-parser';
+import express, { type Express } from 'express';
+import {
+  type AuthenticatedRequest,
+  checkLoginRateLimit,
+  clearLoginRateLimit,
+  clearSessionCookie,
+  extractTokenFromRequest,
+  hashPassword,
+  recordFailedLogin,
+  requireAuth,
+  requireManager,
+  revokeSessionToken,
+  setSessionCookie,
+  signSessionToken,
+  verifyCsrfForCookieMutations,
+  verifyPassword,
+} from './auth.ts';
+import { DEFAULT_TIMEZONE, getTodayInTimezone, isValidDateString } from './dateUtils.ts';
+import {
+  computeDashboardKPIs,
+  computeEmployeePerformance,
+  computePerformanceChart,
+  computeProductivityHeatmap,
+  enrichTasks,
+  filterTasksForQuery,
+  generateReportBuffer,
+  resolveDatePreset,
+} from './mis.ts';
+import {
+  appendActivityLog,
+  appendNotification,
+  getFirstScheduledDate,
+  runRecurrenceRollover,
+  scheduleNextAfterCompletion,
+  spawnOccurrenceForRule,
+} from './recurrence.ts';
+import { mutateDb, readDb } from './store.ts';
+import type {
+  RecurringRule,
+  TaskFrequency,
+  TaskItem,
+  TaskPriority,
+  TaskStatus,
+  UserProfile,
+  UserRole,
+} from '../src/types/workhub.ts';
+
+function makeId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+}
+
+const VALID_PRIORITIES: TaskPriority[] = ['URGENT', 'HIGH', 'MEDIUM', 'LOW'];
+const VALID_STATUSES: TaskStatus[] = ['TO_DO', 'IN_PROGRESS', 'COMPLETED'];
+const VALID_FREQUENCIES: TaskFrequency[] = ['ONE_TIME', 'DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'];
+
+export async function ensureBootstrapManagerFromEnv(): Promise<void> {
+  const envUser = process.env.BOOTSTRAP_MANAGER_USERNAME?.trim();
+  const envPass = process.env.BOOTSTRAP_MANAGER_PASSWORD;
+  const envName = process.env.BOOTSTRAP_MANAGER_NAME?.trim() || 'Accounts Manager';
+  if (!envUser || !envPass || envPass.length < 8) return;
+
+  await mutateDb((db) => {
+    const hasManager = db.users.some((u) => u.role === 'MANAGER');
+    if (hasManager) return;
+    const now = new Date().toISOString();
+    const userId = makeId('usr');
+    const deptId = db.departments[0]?.departmentId ?? 'dept_accounts';
+    db.users.push({
+      userId,
+      fullName: envName,
+      username: envUser.toLowerCase(),
+      role: 'MANAGER',
+      departmentId: deptId,
+      isActive: true,
+      themePreference: 'light',
+      notificationsEnabled: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    db.userSecrets.push({
+      userId,
+      passwordHash: hashPassword(envPass),
+      updatedAt: now,
+    });
+  });
+}
+
+export function createApp(): Express {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+  app.use(cookieParser());
+  app.use('/api', verifyCsrfForCookieMutations);
+
+  // Healthcheck
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', timezone: DEFAULT_TIMEZONE });
+  });
+
+  // --- AUTHENTICATION & BOOTSTRAP ---
+  app.get('/api/auth/bootstrap-status', (_req, res) => {
+    const db = readDb();
+    const hasManager = db.users.some((u) => u.role === 'MANAGER');
+    res.json({ needsSetup: !hasManager });
+  });
+
+  app.post('/api/auth/setup-manager', async (req, res) => {
+    const { fullName, username, password, workspaceName } = req.body ?? {};
+    if (
+      typeof fullName !== 'string' ||
+      fullName.trim().length < 2 ||
+      typeof username !== 'string' ||
+      !/^[a-zA-Z0-9_.-]{3,50}$/.test(username.trim()) ||
+      typeof password !== 'string' ||
+      password.length < 8
+    ) {
+      res.status(400).json({
+        error: 'Provide a valid full name, username (3-50 alphanumeric/._- chars), and password (min 8 chars).',
+      });
+      return;
+    }
+
+    const result = await mutateDb((db) => {
+      const hasManager = db.users.some((u) => u.role === 'MANAGER');
+      if (hasManager) {
+        return { error: 'Manager account already exists. Public signup is disabled.', status: 403 as const };
+      }
+
+      const now = new Date().toISOString();
+      const userId = makeId('usr');
+      const deptId = db.departments[0]?.departmentId ?? 'dept_accounts';
+      const manager: UserProfile = {
+        userId,
+        fullName: fullName.trim().slice(0, 120),
+        username: username.trim().toLowerCase(),
+        role: 'MANAGER',
+        departmentId: deptId,
+        isActive: true,
+        themePreference: 'light',
+        notificationsEnabled: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.users.push(manager);
+      db.userSecrets.push({
+        userId,
+        passwordHash: hashPassword(password),
+        updatedAt: now,
+      });
+
+      if (typeof workspaceName === 'string' && workspaceName.trim().length >= 2) {
+        db.settings.workspaceName = workspaceName.trim().slice(0, 120);
+        db.settings.updatedAt = now;
+      }
+
+      return { user: manager, status: 201 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    const token = signSessionToken(result.user);
+    setSessionCookie(res, token);
+    res.status(201).json({ user: result.user, token });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const { username, password } = req.body ?? {};
+    if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
+      res.status(400).json({ error: 'Username and password are required.' });
+      return;
+    }
+
+    const normUser = username.trim().toLowerCase();
+    const rateKey = `${req.ip || 'unknown'}:${normUser}`;
+    const rate = checkLoginRateLimit(rateKey);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `Too many failed login attempts. Try again in ${rate.retryAfterSec} seconds.`,
+      });
+      return;
+    }
+
+    const db = readDb();
+    const user = db.users.find((u) => u.username.toLowerCase() === normUser);
+    if (!user) {
+      recordFailedLogin(rateKey);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    if (!user.isActive) {
+      res.status(403).json({ error: 'This account has been deactivated. Contact your Manager.' });
+      return;
+    }
+
+    const secret = db.userSecrets.find((s) => s.userId === user.userId);
+    if (!secret || !verifyPassword(password, secret.passwordHash)) {
+      recordFailedLogin(rateKey);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    clearLoginRateLimit(rateKey);
+    const token = signSessionToken(user);
+    setSessionCookie(res, token);
+    res.json({ user, token });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const token = extractTokenFromRequest(req);
+    if (token) revokeSessionToken(token);
+    clearSessionCookie(res);
+    res.json({ success: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.user });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { currentPassword, newPassword } = req.body ?? {};
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 8) {
+      res.status(400).json({ error: 'Current password and new password (min 8 chars) are required.' });
+      return;
+    }
+
+    const result = await mutateDb((db) => {
+      const secret = db.userSecrets.find((s) => s.userId === req.user!.userId);
+      if (!secret || !verifyPassword(currentPassword, secret.passwordHash)) {
+        return { error: 'Current password is incorrect.', status: 400 as const };
+      }
+      secret.passwordHash = hashPassword(newPassword);
+      secret.updatedAt = new Date().toISOString();
+      return { success: true, status: 200 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ success: true });
+  });
+
+  // --- WORKSPACE METADATA (DEPARTMENTS, CATEGORIES, SETTINGS) ---
+  app.get('/api/meta', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const isMgr = req.user!.role === 'MANAGER';
+    res.json({
+      departments: isMgr ? db.departments : db.departments.filter((d) => d.isActive),
+      categories: isMgr ? db.categories : db.categories.filter((c) => c.isActive),
+      settings: db.settings,
+      users: isMgr
+        ? db.users
+        : db.users
+            .filter((u) => u.userId === req.user!.userId)
+            .map((u) => ({ ...u })),
+    });
+  });
+
+  app.patch('/api/settings', requireAuth, requireManager, async (req, res) => {
+    const { workspaceName, timezone, defaultTheme, autoRolloverEnabled } = req.body ?? {};
+    const updated = await mutateDb((db) => {
+      if (typeof workspaceName === 'string' && workspaceName.trim()) {
+        db.settings.workspaceName = workspaceName.trim().slice(0, 120);
+      }
+      if (typeof timezone === 'string' && timezone.trim()) {
+        db.settings.timezone = timezone.trim().slice(0, 64);
+      }
+      if (defaultTheme === 'light' || defaultTheme === 'dark') {
+        db.settings.defaultTheme = defaultTheme;
+      }
+      if (typeof autoRolloverEnabled === 'boolean') {
+        db.settings.autoRolloverEnabled = autoRolloverEnabled;
+      }
+      db.settings.updatedAt = new Date().toISOString();
+      return db.settings;
+    });
+    res.json({ settings: updated });
+  });
+
+  app.patch('/api/preferences', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { themePreference, notificationsEnabled } = req.body ?? {};
+    const updated = await mutateDb((db) => {
+      const user = db.users.find((u) => u.userId === req.user!.userId);
+      if (!user) return null;
+      if (themePreference === 'light' || themePreference === 'dark') {
+        user.themePreference = themePreference;
+      }
+      if (typeof notificationsEnabled === 'boolean') {
+        user.notificationsEnabled = notificationsEnabled;
+      }
+      user.updatedAt = new Date().toISOString();
+      return user;
+    });
+    res.json({ user: updated });
+  });
+
+  app.post('/api/categories', requireAuth, requireManager, async (req, res) => {
+    const { name, color } = req.body ?? {};
+    if (typeof name !== 'string' || name.trim().length < 1) {
+      res.status(400).json({ error: 'Category name is required.' });
+      return;
+    }
+    const category = await mutateDb((db) => {
+      const cat = {
+        categoryId: makeId('cat'),
+        name: name.trim().slice(0, 100),
+        color: typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#6652ED',
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+      db.categories.push(cat);
+      return cat;
+    });
+    res.status(201).json({ category });
+  });
+
+  app.patch('/api/categories/:categoryId', requireAuth, requireManager, async (req, res) => {
+    const { name, color, isActive } = req.body ?? {};
+    const updated = await mutateDb((db) => {
+      const cat = db.categories.find((c) => c.categoryId === req.params.categoryId);
+      if (!cat) return null;
+      if (typeof name === 'string' && name.trim()) cat.name = name.trim().slice(0, 100);
+      if (typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color)) cat.color = color;
+      if (typeof isActive === 'boolean') cat.isActive = isActive;
+      return cat;
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Category not found.' });
+      return;
+    }
+    res.json({ category: updated });
+  });
+
+  app.post('/api/departments', requireAuth, requireManager, async (req, res) => {
+    const { name } = req.body ?? {};
+    if (typeof name !== 'string' || name.trim().length < 1) {
+      res.status(400).json({ error: 'Department name is required.' });
+      return;
+    }
+    const department = await mutateDb((db) => {
+      const dept = {
+        departmentId: makeId('dept'),
+        name: name.trim().slice(0, 100),
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+      db.departments.push(dept);
+      return dept;
+    });
+    res.status(201).json({ department });
+  });
+
+  app.patch('/api/departments/:departmentId', requireAuth, requireManager, async (req, res) => {
+    const { name, isActive } = req.body ?? {};
+    const updated = await mutateDb((db) => {
+      const dept = db.departments.find((d) => d.departmentId === req.params.departmentId);
+      if (!dept) return null;
+      if (typeof name === 'string' && name.trim()) dept.name = name.trim().slice(0, 100);
+      if (typeof isActive === 'boolean') dept.isActive = isActive;
+      return dept;
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Department not found.' });
+      return;
+    }
+    res.json({ department: updated });
+  });
+
+  // --- EMPLOYEE MANAGEMENT (MANAGER ONLY) ---
+  app.get('/api/employees', requireAuth, requireManager, (_req, res) => {
+    const db = readDb();
+    const enriched = enrichTasks(db, db.tasks, db.settings.timezone);
+    const employees = computeEmployeePerformance(db, enriched, db.settings.timezone);
+    res.json({ employees });
+  });
+
+  app.post('/api/employees', requireAuth, requireManager, async (req, res) => {
+    const { fullName, username, password, departmentId, role, isActive } = req.body ?? {};
+    if (
+      typeof fullName !== 'string' ||
+      fullName.trim().length < 2 ||
+      typeof username !== 'string' ||
+      !/^[a-zA-Z0-9_.-]{3,50}$/.test(username.trim()) ||
+      typeof password !== 'string' ||
+      password.length < 6
+    ) {
+      res.status(400).json({
+        error: 'Valid full name, unique username (3-50 chars), and password (min 6 chars) are required.',
+      });
+      return;
+    }
+
+    const chosenRole: UserRole = role === 'MANAGER' ? 'MANAGER' : 'TEAM_MEMBER';
+    const normUsername = username.trim().toLowerCase();
+
+    const result = await mutateDb((db) => {
+      if (db.users.some((u) => u.username.toLowerCase() === normUsername)) {
+        return { error: 'Username already exists. Choose a unique username.', status: 409 as const };
+      }
+      const validDept = db.departments.find((d) => d.departmentId === departmentId)
+        ? departmentId
+        : (db.departments[0]?.departmentId ?? 'dept_accounts');
+
+      const now = new Date().toISOString();
+      const userId = makeId('usr');
+      const user: UserProfile = {
+        userId,
+        fullName: fullName.trim().slice(0, 120),
+        username: normUsername,
+        role: chosenRole,
+        departmentId: validDept,
+        isActive: typeof isActive === 'boolean' ? isActive : true,
+        themePreference: 'light',
+        notificationsEnabled: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.users.push(user);
+      db.userSecrets.push({
+        userId,
+        passwordHash: hashPassword(password),
+        updatedAt: now,
+      });
+      return { user, status: 201 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ employee: result.user });
+  });
+
+  app.patch('/api/employees/:userId', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+    const { fullName, username, departmentId, role, isActive } = req.body ?? {};
+    const targetId = req.params.userId;
+
+    const result = await mutateDb((db) => {
+      const user = db.users.find((u) => u.userId === targetId);
+      if (!user) return { error: 'Employee not found.', status: 404 as const };
+
+      if (typeof username === 'string' && username.trim()) {
+        const norm = username.trim().toLowerCase();
+        if (!/^[a-zA-Z0-9_.-]{3,50}$/.test(norm)) {
+          return { error: 'Invalid username format.', status: 400 as const };
+        }
+        if (db.users.some((u) => u.userId !== targetId && u.username.toLowerCase() === norm)) {
+          return { error: 'Username already taken.', status: 409 as const };
+        }
+        user.username = norm;
+      }
+      if (typeof fullName === 'string' && fullName.trim()) {
+        user.fullName = fullName.trim().slice(0, 120);
+      }
+      if (typeof departmentId === 'string' && db.departments.some((d) => d.departmentId === departmentId)) {
+        user.departmentId = departmentId;
+      }
+      if (role === 'MANAGER' || role === 'TEAM_MEMBER') {
+        if (targetId === req.user!.userId && role !== 'MANAGER') {
+          return { error: 'You cannot downgrade your own Manager role.', status: 400 as const };
+        }
+        user.role = role;
+      }
+      if (typeof isActive === 'boolean') {
+        if (targetId === req.user!.userId && !isActive) {
+          return { error: 'You cannot deactivate your own account.', status: 400 as const };
+        }
+        user.isActive = isActive;
+      }
+      user.updatedAt = new Date().toISOString();
+      return { user, status: 200 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ employee: result.user });
+  });
+
+  app.post('/api/employees/:userId/reset-password', requireAuth, requireManager, async (req, res) => {
+    const { newPassword } = req.body ?? {};
+    if (typeof newPassword !== 'string' || newPassword.length < 6) {
+      res.status(400).json({ error: 'New password must be at least 6 characters.' });
+      return;
+    }
+    const result = await mutateDb((db) => {
+      const user = db.users.find((u) => u.userId === req.params.userId);
+      if (!user) return { error: 'Employee not found.', status: 404 as const };
+      const secret = db.userSecrets.find((s) => s.userId === user.userId);
+      const now = new Date().toISOString();
+      if (secret) {
+        secret.passwordHash = hashPassword(newPassword);
+        secret.updatedAt = now;
+      } else {
+        db.userSecrets.push({ userId: user.userId, passwordHash: hashPassword(newPassword), updatedAt: now });
+      }
+      return { success: true, status: 200 as const };
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ success: true });
+  });
+
+  app.post('/api/employees/:userId/reassign-tasks', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+    const fromUserId = req.params.userId;
+    const { toUserId } = req.body ?? {};
+    if (typeof toUserId !== 'string' || !toUserId) {
+      res.status(400).json({ error: 'Target employee (toUserId) is required.' });
+      return;
+    }
+
+    const result = await mutateDb((db) => {
+      const targetUser = db.users.find((u) => u.userId === toUserId && u.isActive);
+      const fromUser = db.users.find((u) => u.userId === fromUserId);
+      if (!fromUser || !targetUser) {
+        return { error: 'Source or active target employee not found.', status: 404 as const };
+      }
+
+      const now = new Date().toISOString();
+      let count = 0;
+
+      for (const task of db.tasks) {
+        if (task.assignedTo === fromUserId && task.status !== 'COMPLETED') {
+          task.assignedTo = toUserId;
+          task.updatedAt = now;
+          const inst = db.taskInstances.find((i) => i.taskId === task.taskId);
+          if (inst) inst.assignedTo = toUserId;
+
+          appendActivityLog(db, {
+            taskId: task.taskId,
+            taskTitle: task.title,
+            instanceId: task.instanceId,
+            userId: req.user!.userId,
+            userName: req.user!.fullName,
+            action: 'EMPLOYEE_REASSIGNED',
+            changes: `Reassigned from ${fromUser.fullName} to ${targetUser.fullName}`,
+            timestamp: now,
+          });
+          appendNotification(db, {
+            userId: toUserId,
+            title: 'Task Reassigned to You',
+            message: `"${task.title}" was reassigned to you by ${req.user!.fullName}.`,
+            type: 'TASK_REASSIGNED',
+            taskId: task.taskId,
+            createdAt: now,
+          });
+          count += 1;
+        }
+      }
+
+      for (const rule of db.recurringRules) {
+        if (rule.assignedTo === fromUserId && rule.isActive) {
+          rule.assignedTo = toUserId;
+          rule.updatedAt = now;
+        }
+      }
+
+      return { reassignedCount: count, status: 200 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ reassignedCount: result.reassignedCount });
+  });
+
+  app.get('/api/employees/:userId/profile', requireAuth, requireManager, (req, res) => {
+    const db = readDb();
+    const enriched = enrichTasks(db, db.tasks, db.settings.timezone);
+    const stats = computeEmployeePerformance(db, enriched, db.settings.timezone).find(
+      (e) => e.userId === req.params.userId
+    );
+    if (!stats) {
+      res.status(404).json({ error: 'Employee not found.' });
+      return;
+    }
+    const tasks = enriched.filter((t) => t.assignedTo === req.params.userId);
+    res.json({ employee: stats, tasks });
+  });
+
+  // --- RECURRING RULES & ROLLOVER ---
+  app.get('/api/recurring-rules', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const isMgr = req.user!.role === 'MANAGER';
+    const userMap = new Map(db.users.map((u) => [u.userId, u.fullName]));
+    const catMap = new Map(db.categories.map((c) => [c.categoryId, c.name]));
+
+    const rules = db.recurringRules
+      .filter((r) => isMgr || r.assignedTo === req.user!.userId)
+      .map((r) => {
+        const openInst = db.taskInstances.find(
+          (i) => i.recurringRuleId === r.ruleId && i.status !== 'COMPLETED'
+        );
+        return {
+          ...r,
+          assignedToName: userMap.get(r.assignedTo) ?? 'Unknown',
+          categoryName: catMap.get(r.categoryId) ?? 'General Accounts',
+          currentOpenDueDate: openInst?.currentDueDate ?? null,
+          currentCarriedForwardCount: openInst?.carriedForwardCount ?? 0,
+        };
+      });
+
+    res.json({ rules });
+  });
+
+  app.post('/api/recurring-rules', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+    const {
+      title,
+      description,
+      assignedTo,
+      priority,
+      categoryId,
+      frequency,
+      weekdays,
+      monthlyDay,
+      customIntervalDays,
+      startDate,
+      endDate,
+      isLocked,
+    } = req.body ?? {};
+
+    if (
+      typeof title !== 'string' ||
+      title.trim().length < 1 ||
+      typeof assignedTo !== 'string' ||
+      !VALID_PRIORITIES.includes(priority) ||
+      !['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'].includes(frequency) ||
+      !isValidDateString(startDate)
+    ) {
+      res.status(400).json({ error: 'Invalid recurring rule configuration.' });
+      return;
+    }
+
+    if (endDate && (!isValidDateString(endDate) || endDate < startDate)) {
+      res.status(400).json({ error: 'End date must be on or after start date.' });
+      return;
+    }
+
+    const result = await mutateDb((db) => {
+      const assignee = db.users.find((u) => u.userId === assignedTo && u.isActive);
+      if (!assignee) return { error: 'Assigned employee not found or inactive.', status: 404 as const };
+
+      const validCategory = db.categories.find((c) => c.categoryId === categoryId)
+        ? categoryId
+        : (db.categories[0]?.categoryId ?? 'cat_general');
+
+      const now = new Date().toISOString();
+      const rule: RecurringRule = {
+        ruleId: makeId('rul'),
+        title: title.trim().slice(0, 200),
+        description: typeof description === 'string' ? description.trim().slice(0, 2000) : '',
+        assignedTo,
+        createdBy: req.user!.userId,
+        frequency,
+        weekdays: Array.isArray(weekdays) ? weekdays.filter((w) => Number.isInteger(w) && w >= 0 && w <= 6) : [],
+        monthlyDay: typeof monthlyDay === 'number' ? Math.min(31, Math.max(1, monthlyDay)) : undefined,
+        customIntervalDays:
+          typeof customIntervalDays === 'number' ? Math.min(365, Math.max(1, customIntervalDays)) : undefined,
+        startDate,
+        endDate: endDate || undefined,
+        priority,
+        categoryId: validCategory,
+        isLocked: Boolean(isLocked),
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      db.recurringRules.push(rule);
+
+      const firstDate = getFirstScheduledDate(rule);
+      if (firstDate) {
+        spawnOccurrenceForRule(db, rule, firstDate, now);
+      }
+
+      // Immediately run rollover in case startDate was set in the past
+      runRecurrenceRollover(db);
+
+      return { rule, status: 201 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ rule: result.rule });
+  });
+
+  app.patch('/api/recurring-rules/:ruleId', requireAuth, requireManager, async (req, res) => {
+    const {
+      title,
+      description,
+      assignedTo,
+      priority,
+      categoryId,
+      frequency,
+      weekdays,
+      monthlyDay,
+      customIntervalDays,
+      startDate,
+      endDate,
+      isLocked,
+      isActive,
+    } = req.body ?? {};
+
+    const result = await mutateDb((db) => {
+      const rule = db.recurringRules.find((r) => r.ruleId === req.params.ruleId);
+      if (!rule) return { error: 'Recurring rule not found.', status: 404 as const };
+
+      if (typeof title === 'string' && title.trim()) rule.title = title.trim().slice(0, 200);
+      if (typeof description === 'string') rule.description = description.trim().slice(0, 2000);
+      if (typeof assignedTo === 'string' && db.users.some((u) => u.userId === assignedTo)) {
+        rule.assignedTo = assignedTo;
+      }
+      if (VALID_PRIORITIES.includes(priority)) rule.priority = priority;
+      if (typeof categoryId === 'string' && db.categories.some((c) => c.categoryId === categoryId)) {
+        rule.categoryId = categoryId;
+      }
+      if (['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'].includes(frequency)) rule.frequency = frequency;
+      if (Array.isArray(weekdays)) rule.weekdays = weekdays;
+      if (typeof monthlyDay === 'number') rule.monthlyDay = Math.min(31, Math.max(1, monthlyDay));
+      if (typeof customIntervalDays === 'number') rule.customIntervalDays = Math.min(365, Math.max(1, customIntervalDays));
+      if (isValidDateString(startDate)) rule.startDate = startDate;
+      if (endDate === '' || endDate === null) rule.endDate = undefined;
+      else if (isValidDateString(endDate)) rule.endDate = endDate;
+      if (typeof isLocked === 'boolean') rule.isLocked = isLocked;
+      if (typeof isActive === 'boolean') rule.isActive = isActive;
+
+      const now = new Date().toISOString();
+      rule.updatedAt = now;
+
+      // Sync open (non-completed) task for this rule
+      for (const t of db.tasks) {
+        if (t.recurringRuleId === rule.ruleId && t.status !== 'COMPLETED') {
+          t.title = rule.title;
+          t.description = rule.description;
+          t.assignedTo = rule.assignedTo;
+          t.priority = rule.priority;
+          t.categoryId = rule.categoryId;
+          t.frequency = rule.frequency;
+          t.isLocked = rule.isLocked;
+          t.updatedAt = now;
+        }
+      }
+      return { rule, status: 200 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ rule: result.rule });
+  });
+
+  app.delete('/api/recurring-rules/:ruleId', requireAuth, requireManager, async (req, res) => {
+    const result = await mutateDb((db) => {
+      const idx = db.recurringRules.findIndex((r) => r.ruleId === req.params.ruleId);
+      if (idx === -1) return { error: 'Recurring rule not found.', status: 404 as const };
+      db.recurringRules[idx].isActive = false;
+      db.recurringRules[idx].updatedAt = new Date().toISOString();
+      return { success: true, status: 200 as const };
+    });
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ success: true });
+  });
+
+  app.post('/api/recurring-rules/run-rollover', requireAuth, requireManager, async (req, res) => {
+    const { simulateDate } = req.body ?? {};
+    const targetDate = isValidDateString(simulateDate) ? simulateDate : undefined;
+    const stats = await mutateDb((db) => runRecurrenceRollover(db, targetDate));
+    res.json(stats);
+  });
+
+  // --- TASKS ---
+  app.get('/api/tasks', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const isMgr = req.user!.role === 'MANAGER';
+    const rawTasks = isMgr
+      ? db.tasks
+      : db.tasks.filter((t) => t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId);
+
+    const enriched = enrichTasks(db, rawTasks, db.settings.timezone);
+
+    const preset = typeof req.query.dateRange === 'string' ? req.query.dateRange : undefined;
+    const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const customEnd = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+    const resolvedRange = resolveDatePreset(preset, customStart, customEnd, db.settings.timezone);
+
+    const filtered = filterTasksForQuery(enriched, {
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      assignedTo: isMgr && typeof req.query.assignedTo === 'string' ? req.query.assignedTo : undefined,
+      departmentId: typeof req.query.departmentId === 'string' ? req.query.departmentId : undefined,
+      priority: typeof req.query.priority === 'string' ? req.query.priority : undefined,
+      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
+      frequency: typeof req.query.frequency === 'string' ? req.query.frequency : undefined,
+      taskType: typeof req.query.taskType === 'string' ? req.query.taskType : undefined,
+      overdueOnly: req.query.overdueOnly === 'true',
+      carriedForwardOnly: req.query.carriedForwardOnly === 'true',
+      startDate: resolvedRange.start,
+      endDate: resolvedRange.end,
+      tab: typeof req.query.tab === 'string' ? req.query.tab : undefined,
+      viewerUserId: req.user!.userId,
+      tz: db.settings.timezone,
+    });
+
+    res.json({ tasks: filtered });
+  });
+
+  app.post('/api/tasks', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const {
+      title,
+      description,
+      assignedTo,
+      categoryId,
+      priority,
+      startDate,
+      dueDate,
+      taskType,
+      frequency,
+      weekdays,
+      monthlyDay,
+      customIntervalDays,
+      endDate,
+      isLocked,
+    } = req.body ?? {};
+
+    const isMgr = req.user!.role === 'MANAGER';
+    const today = getTodayInTimezone(readDb().settings.timezone);
+    const effectiveStart = isValidDateString(startDate) ? startDate : today;
+    const effectiveDue = isValidDateString(dueDate) ? dueDate : effectiveStart;
+
+    if (typeof title !== 'string' || title.trim().length < 1) {
+      res.status(400).json({ error: 'Task title is required.' });
+      return;
+    }
+    if (!VALID_PRIORITIES.includes(priority)) {
+      res.status(400).json({ error: 'Valid priority (URGENT, HIGH, MEDIUM, LOW) is required.' });
+      return;
+    }
+
+    const isRecurringRequest = taskType === 'RECURRING' || (frequency && frequency !== 'ONE_TIME');
+    if (!isMgr && isRecurringRequest) {
+      res.status(403).json({ error: 'Only Managers can create recurring task templates.' });
+      return;
+    }
+    if (!isMgr && isLocked) {
+      res.status(403).json({ error: 'Only Managers can lock tasks.' });
+      return;
+    }
+
+    const targetAssignedTo = isMgr && typeof assignedTo === 'string' && assignedTo ? assignedTo : req.user!.userId;
+
+    const result = await mutateDb((db) => {
+      const assignee = db.users.find((u) => u.userId === targetAssignedTo && u.isActive);
+      if (!assignee) return { error: 'Assigned employee not found or inactive.', status: 404 as const };
+
+      const validCategory = db.categories.find((c) => c.categoryId === categoryId)
+        ? categoryId
+        : (db.categories[0]?.categoryId ?? 'cat_general');
+      const now = new Date().toISOString();
+
+      if (isRecurringRequest) {
+        const recFreq = VALID_FREQUENCIES.includes(frequency) && frequency !== 'ONE_TIME' ? frequency : 'DAILY';
+        const rule: RecurringRule = {
+          ruleId: makeId('rul'),
+          title: title.trim().slice(0, 200),
+          description: typeof description === 'string' ? description.trim().slice(0, 2000) : '',
+          assignedTo: targetAssignedTo,
+          createdBy: req.user!.userId,
+          frequency: recFreq as RecurringRule['frequency'],
+          weekdays: Array.isArray(weekdays) ? weekdays.filter((w) => Number.isInteger(w) && w >= 0 && w <= 6) : [],
+          monthlyDay: typeof monthlyDay === 'number' ? Math.min(31, Math.max(1, monthlyDay)) : undefined,
+          customIntervalDays:
+            typeof customIntervalDays === 'number' ? Math.min(365, Math.max(1, customIntervalDays)) : undefined,
+          startDate: effectiveStart,
+          endDate: isValidDateString(endDate) ? endDate : undefined,
+          priority,
+          categoryId: validCategory,
+          isLocked: Boolean(isLocked),
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.recurringRules.push(rule);
+        const firstDate = getFirstScheduledDate(rule);
+        const spawned = firstDate ? spawnOccurrenceForRule(db, rule, firstDate, now) : null;
+        runRecurrenceRollover(db);
+        const createdTask = spawned?.task ?? db.tasks.find((t) => t.recurringRuleId === rule.ruleId);
+        return { task: createdTask, rule, status: 201 as const };
+      }
+
+      const taskId = makeId('tsk');
+      const task: TaskItem = {
+        taskId,
+        title: title.trim().slice(0, 200),
+        description: typeof description === 'string' ? description.trim().slice(0, 2000) : '',
+        assignedTo: targetAssignedTo,
+        createdBy: req.user!.userId,
+        categoryId: validCategory,
+        priority,
+        status: 'TO_DO',
+        isRecurring: false,
+        frequency: 'ONE_TIME',
+        isLocked: isMgr ? Boolean(isLocked) : false,
+        startDate: effectiveStart,
+        dueDate: effectiveDue,
+        originalDueDate: effectiveDue,
+        carriedForwardCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.tasks.push(task);
+
+      appendActivityLog(db, {
+        taskId,
+        taskTitle: task.title,
+        userId: req.user!.userId,
+        userName: req.user!.fullName,
+        action: 'TASK_CREATED',
+        changes: `Created one-time task due ${effectiveDue} assigned to ${assignee.fullName}`,
+        timestamp: now,
+      });
+
+      if (targetAssignedTo !== req.user!.userId) {
+        appendNotification(db, {
+          userId: targetAssignedTo,
+          title: 'New Task Assigned',
+          message: `${req.user!.fullName} assigned "${task.title}" (Due ${effectiveDue}).`,
+          type: 'TASK_ASSIGNED',
+          taskId,
+          createdAt: now,
+        });
+      }
+
+      return { task, status: 201 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    const db = readDb();
+    const view = result.task ? enrichTasks(db, [result.task], db.settings.timezone)[0] : null;
+    res.status(201).json({ task: view, rule: 'rule' in result ? result.rule : undefined });
+  });
+
+  app.patch('/api/tasks/:taskId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const taskId = req.params.taskId;
+    const isMgr = req.user!.role === 'MANAGER';
+    const body = req.body ?? {};
+
+    const result = await mutateDb((db) => {
+      const task = db.tasks.find((t) => t.taskId === taskId);
+      if (!task) return { error: 'Task not found.', status: 404 as const };
+
+      if (!isMgr && task.assignedTo !== req.user!.userId && task.createdBy !== req.user!.userId) {
+        return { error: 'You do not have permission to access this task.', status: 403 as const };
+      }
+
+      // Enforce locked-task restrictions for non-managers
+      const restrictedFields = ['title', 'description', 'priority', 'dueDate', 'startDate', 'assignedTo', 'categoryId', 'isLocked', 'frequency'];
+      if (!isMgr && task.isLocked) {
+        const attemptedRestricted = restrictedFields.some(
+          (field) => body[field] !== undefined && body[field] !== (task as unknown as Record<string, unknown>)[field]
+        );
+        if (attemptedRestricted) {
+          return {
+            error: 'This task is locked by your Manager. You may only update its progress status or add remarks.',
+            status: 403 as const,
+          };
+        }
+      }
+
+      // Employees cannot reassign tasks or lock/unlock tasks
+      if (!isMgr) {
+        if (body.assignedTo !== undefined && body.assignedTo !== task.assignedTo) {
+          return { error: 'Only Managers can reassign tasks.', status: 403 as const };
+        }
+        if (body.isLocked !== undefined && body.isLocked !== task.isLocked) {
+          return { error: 'Only Managers can lock or unlock tasks.', status: 403 as const };
+        }
+        if (task.createdBy !== req.user!.userId && !task.isLocked) {
+          // Manager-assigned unlocked task: employee can update status, or only creator can edit personal details
+          const nonStatusEdit = ['title', 'description', 'priority', 'dueDate', 'startDate', 'categoryId'].some(
+            (f) => body[f] !== undefined && body[f] !== (task as unknown as Record<string, unknown>)[f]
+          );
+          if (nonStatusEdit) {
+            return { error: 'You can only edit details of tasks you created yourself.', status: 403 as const };
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+      const prevStatus = task.status;
+      const prevPriority = task.priority;
+      const prevDueDate = task.dueDate;
+      const prevAssignee = task.assignedTo;
+      const prevLocked = task.isLocked;
+
+      if (typeof body.title === 'string' && body.title.trim() && body.title.trim() !== task.title) {
+        const oldTitle = task.title;
+        task.title = body.title.trim().slice(0, 200);
+        appendActivityLog(db, {
+          taskId,
+          taskTitle: task.title,
+          instanceId: task.instanceId,
+          userId: req.user!.userId,
+          userName: req.user!.fullName,
+          action: 'TASK_EDITED',
+          changes: `Title updated from "${oldTitle}" to "${task.title}"`,
+          timestamp: now,
+        });
+      }
+
+      if (typeof body.description === 'string' && body.description.trim() !== task.description) {
+        task.description = body.description.trim().slice(0, 2000);
+        appendActivityLog(db, {
+          taskId,
+          taskTitle: task.title,
+          instanceId: task.instanceId,
+          userId: req.user!.userId,
+          userName: req.user!.fullName,
+          action: 'TASK_EDITED',
+          changes: 'Updated task instructions/description',
+          timestamp: now,
+        });
+      }
+
+      if (typeof body.categoryId === 'string' && db.categories.some((c) => c.categoryId === body.categoryId)) {
+        task.categoryId = body.categoryId;
+      }
+
+      if (VALID_PRIORITIES.includes(body.priority) && body.priority !== prevPriority) {
+        task.priority = body.priority;
+        appendActivityLog(db, {
+          taskId,
+          taskTitle: task.title,
+          instanceId: task.instanceId,
+          userId: req.user!.userId,
+          userName: req.user!.fullName,
+          action: 'PRIORITY_CHANGED',
+          changes: `Priority changed from ${prevPriority} to ${task.priority}`,
+          timestamp: now,
+        });
+        appendNotification(db, {
+          userId: task.assignedTo,
+          title: 'Task Priority Changed',
+          message: `"${task.title}" priority changed from ${prevPriority} to ${task.priority}.`,
+          type: 'PRIORITY_CHANGED',
+          taskId,
+          createdAt: now,
+        });
+      }
+
+      if (isMgr && typeof body.assignedTo === 'string' && body.assignedTo !== prevAssignee) {
+        const newEmp = db.users.find((u) => u.userId === body.assignedTo && u.isActive);
+        if (!newEmp) return { error: 'Target employee not found or inactive.', status: 404 as const };
+        const oldEmp = db.users.find((u) => u.userId === prevAssignee);
+        task.assignedTo = newEmp.userId;
+        const inst = db.taskInstances.find((i) => i.taskId === taskId);
+        if (inst) inst.assignedTo = newEmp.userId;
+
+        appendActivityLog(db, {
+          taskId,
+          taskTitle: task.title,
+          instanceId: task.instanceId,
+          userId: req.user!.userId,
+          userName: req.user!.fullName,
+          action: 'EMPLOYEE_REASSIGNED',
+          changes: `Reassigned from ${oldEmp?.fullName ?? prevAssignee} to ${newEmp.fullName}`,
+          timestamp: now,
+        });
+        appendNotification(db, {
+          userId: newEmp.userId,
+          title: 'Task Reassigned to You',
+          message: `${req.user!.fullName} assigned "${task.title}" to you.`,
+          type: 'TASK_REASSIGNED',
+          taskId,
+          createdAt: now,
+        });
+      }
+
+      if (isValidDateString(body.startDate)) {
+        task.startDate = body.startDate;
+      }
+
+      if (isValidDateString(body.dueDate) && body.dueDate !== prevDueDate) {
+        task.dueDate = body.dueDate;
+        const inst = db.taskInstances.find((i) => i.taskId === taskId);
+        if (inst) inst.currentDueDate = body.dueDate;
+
+        appendActivityLog(db, {
+          taskId,
+          taskTitle: task.title,
+          instanceId: task.instanceId,
+          userId: req.user!.userId,
+          userName: req.user!.fullName,
+          action: 'TASK_RESCHEDULED',
+          changes: `Due date rescheduled from ${prevDueDate} to ${body.dueDate}`,
+          timestamp: now,
+        });
+        appendNotification(db, {
+          userId: task.assignedTo,
+          title: 'Task Due Date Updated',
+          message: `"${task.title}" due date changed from ${prevDueDate} to ${body.dueDate}.`,
+          type: 'DUE_DATE_CHANGED',
+          taskId,
+          createdAt: now,
+        });
+      }
+
+      if (isMgr && typeof body.isLocked === 'boolean' && body.isLocked !== prevLocked) {
+        task.isLocked = body.isLocked;
+        appendActivityLog(db, {
+          taskId,
+          taskTitle: task.title,
+          instanceId: task.instanceId,
+          userId: req.user!.userId,
+          userName: req.user!.fullName,
+          action: body.isLocked ? 'TASK_LOCKED' : 'TASK_UNLOCKED',
+          changes: body.isLocked ? 'Task locked by Manager' : 'Task unlocked by Manager',
+          timestamp: now,
+        });
+      }
+
+      let nextSpawnedTask: TaskItem | null = null;
+
+      if (VALID_STATUSES.includes(body.status) && body.status !== prevStatus) {
+        if (!isMgr && prevStatus === 'COMPLETED') {
+          return { error: 'Completed tasks can only be reopened by a Manager.', status: 403 as const };
+        }
+        task.status = body.status;
+
+        const inst = db.taskInstances.find((i) => i.taskId === taskId);
+        if (inst) {
+          inst.status = body.status;
+        }
+
+        if (body.status === 'IN_PROGRESS') {
+          appendActivityLog(db, {
+            taskId,
+            taskTitle: task.title,
+            instanceId: task.instanceId,
+            userId: req.user!.userId,
+            userName: req.user!.fullName,
+            action: prevStatus === 'COMPLETED' ? 'TASK_REOPENED' : 'TASK_STARTED',
+            changes: prevStatus === 'COMPLETED' ? 'Task reopened to In Progress' : 'Marked task In Progress',
+            timestamp: now,
+          });
+          if (prevStatus === 'COMPLETED') {
+            task.completedAt = undefined;
+            task.completedBy = undefined;
+            if (inst) inst.completedAt = undefined;
+          }
+        } else if (body.status === 'COMPLETED') {
+          task.completedAt = now;
+          task.completedBy = req.user!.userId;
+          if (inst) inst.completedAt = now;
+
+          appendActivityLog(db, {
+            taskId,
+            taskTitle: task.title,
+            instanceId: task.instanceId,
+            userId: req.user!.userId,
+            userName: req.user!.fullName,
+            action: 'TASK_COMPLETED',
+            changes: `Completed by ${req.user!.fullName} (Due: ${task.dueDate}, Original: ${task.originalDueDate})`,
+            timestamp: now,
+          });
+
+          // Notify managers when an employee completes a task
+          if (req.user!.role === 'TEAM_MEMBER') {
+            for (const mgr of db.users.filter((u) => u.role === 'MANAGER' && u.isActive)) {
+              appendNotification(db, {
+                userId: mgr.userId,
+                title: 'Task Completed',
+                message: `${req.user!.fullName} completed "${task.title}".`,
+                type: 'TASK_COMPLETED',
+                taskId,
+                createdAt: now,
+              });
+            }
+          }
+
+          // Trigger next occurrence in recurring rule
+          nextSpawnedTask = scheduleNextAfterCompletion(db, task);
+        } else if (body.status === 'TO_DO' && prevStatus === 'COMPLETED') {
+          task.completedAt = undefined;
+          task.completedBy = undefined;
+          if (inst) inst.completedAt = undefined;
+          appendActivityLog(db, {
+            taskId,
+            taskTitle: task.title,
+            instanceId: task.instanceId,
+            userId: req.user!.userId,
+            userName: req.user!.fullName,
+            action: 'TASK_REOPENED',
+            changes: 'Task reopened to To Do by Manager',
+            timestamp: now,
+          });
+        }
+      }
+
+      task.updatedAt = now;
+      return { task, nextSpawnedTask, status: 200 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    const db = readDb();
+    const enriched = enrichTasks(db, [result.task], db.settings.timezone)[0];
+    const nextView = result.nextSpawnedTask
+      ? enrichTasks(db, [result.nextSpawnedTask], db.settings.timezone)[0]
+      : null;
+
+    res.json({ task: enriched, nextRecurringTask: nextView });
+  });
+
+  app.post('/api/tasks/bulk-action', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+    const { taskIds, action, assignedTo, priority, status } = req.body ?? {};
+    if (!Array.isArray(taskIds) || taskIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one task.' });
+      return;
+    }
+
+    const count = await mutateDb((db) => {
+      let affected = 0;
+      const now = new Date().toISOString();
+      for (const id of taskIds) {
+        const task = db.tasks.find((t) => t.taskId === id);
+        if (!task) continue;
+        if (action === 'ASSIGN' && typeof assignedTo === 'string' && db.users.some((u) => u.userId === assignedTo)) {
+          task.assignedTo = assignedTo;
+          affected += 1;
+        } else if (action === 'PRIORITY' && VALID_PRIORITIES.includes(priority)) {
+          task.priority = priority;
+          affected += 1;
+        } else if (action === 'STATUS' && VALID_STATUSES.includes(status)) {
+          task.status = status;
+          if (status === 'COMPLETED') {
+            task.completedAt = now;
+            task.completedBy = req.user!.userId;
+            const inst = db.taskInstances.find((i) => i.taskId === task.taskId);
+            if (inst) {
+              inst.status = 'COMPLETED';
+              inst.completedAt = now;
+            }
+            scheduleNextAfterCompletion(db, task);
+          }
+          affected += 1;
+        } else if (action === 'LOCK') {
+          task.isLocked = true;
+          affected += 1;
+        } else if (action === 'UNLOCK') {
+          task.isLocked = false;
+          affected += 1;
+        }
+        task.updatedAt = now;
+      }
+      return affected;
+    });
+
+    res.json({ updatedCount: count });
+  });
+
+  app.delete('/api/tasks/:taskId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const taskId = req.params.taskId;
+    const isMgr = req.user!.role === 'MANAGER';
+
+    const result = await mutateDb((db) => {
+      const idx = db.tasks.findIndex((t) => t.taskId === taskId);
+      if (idx === -1) return { error: 'Task not found.', status: 404 as const };
+      const task = db.tasks[idx];
+
+      if (!isMgr) {
+        if (task.isLocked || task.isRecurring || task.createdBy !== req.user!.userId) {
+          return {
+            error: 'Employees can only delete personal unlocked one-time tasks they created.',
+            status: 403 as const,
+          };
+        }
+      }
+
+      db.tasks.splice(idx, 1);
+      if (task.instanceId) {
+        db.taskInstances = db.taskInstances.filter((i) => i.instanceId !== task.instanceId);
+      }
+
+      appendActivityLog(db, {
+        taskId: task.taskId,
+        taskTitle: task.title,
+        instanceId: task.instanceId,
+        userId: req.user!.userId,
+        userName: req.user!.fullName,
+        action: 'TASK_DELETED',
+        changes: `Task "${task.title}" deleted by ${req.user!.fullName}`,
+      });
+
+      return { success: true, status: 200 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ success: true });
+  });
+
+  app.get('/api/tasks/:taskId/details', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const task = db.tasks.find((t) => t.taskId === req.params.taskId);
+    if (!task) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+    if (req.user!.role !== 'MANAGER' && task.assignedTo !== req.user!.userId && task.createdBy !== req.user!.userId) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const enriched = enrichTasks(db, [task], db.settings.timezone)[0];
+    const comments = db.taskComments
+      .filter((c) => c.taskId === task.taskId)
+      .sort((a, b) => (a.createdAt > b.createdAt ? 1 : -1));
+    const activity = db.activityLogs
+      .filter((l) => l.taskId === task.taskId)
+      .sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1));
+    const rule = task.recurringRuleId
+      ? db.recurringRules.find((r) => r.ruleId === task.recurringRuleId) ?? null
+      : null;
+
+    res.json({ task: enriched, comments, activity, rule });
+  });
+
+  app.post('/api/tasks/:taskId/comments', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const { message } = req.body ?? {};
+    if (typeof message !== 'string' || message.trim().length < 1) {
+      res.status(400).json({ error: 'Comment message is required.' });
+      return;
+    }
+
+    const result = await mutateDb((db) => {
+      const task = db.tasks.find((t) => t.taskId === req.params.taskId);
+      if (!task) return { error: 'Task not found.', status: 404 as const };
+      if (req.user!.role !== 'MANAGER' && task.assignedTo !== req.user!.userId && task.createdBy !== req.user!.userId) {
+        return { error: 'Access denied.', status: 403 as const };
+      }
+
+      const now = new Date().toISOString();
+      const comment = {
+        commentId: makeId('cmt'),
+        taskId: task.taskId,
+        instanceId: task.instanceId,
+        userId: req.user!.userId,
+        userName: req.user!.fullName,
+        userRole: req.user!.role,
+        message: message.trim().slice(0, 2000),
+        createdAt: now,
+      };
+      db.taskComments.push(comment);
+
+      appendActivityLog(db, {
+        taskId: task.taskId,
+        taskTitle: task.title,
+        instanceId: task.instanceId,
+        userId: req.user!.userId,
+        userName: req.user!.fullName,
+        action: 'WORK_UPDATE_ADDED',
+        changes: comment.message.slice(0, 140),
+        timestamp: now,
+      });
+
+      if (req.user!.role === 'MANAGER' && task.assignedTo !== req.user!.userId) {
+        appendNotification(db, {
+          userId: task.assignedTo,
+          title: 'Manager Commented',
+          message: `${req.user!.fullName} commented on "${task.title}": ${comment.message.slice(0, 80)}`,
+          type: 'COMMENT_ADDED',
+          taskId: task.taskId,
+          createdAt: now,
+        });
+      } else if (req.user!.role === 'TEAM_MEMBER') {
+        for (const mgr of db.users.filter((u) => u.role === 'MANAGER' && u.isActive)) {
+          appendNotification(db, {
+            userId: mgr.userId,
+            title: 'Work Update Added',
+            message: `${req.user!.fullName} posted an update on "${task.title}".`,
+            type: 'COMMENT_ADDED',
+            taskId: task.taskId,
+            createdAt: now,
+          });
+        }
+      }
+
+      return { comment, status: 201 as const };
+    });
+
+    if ('error' in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ comment: result.comment });
+  });
+
+  // --- NOTIFICATIONS ---
+  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const list = db.notifications
+      .filter((n) => n.userId === req.user!.userId)
+      .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+    const unreadCount = list.filter((n) => !n.isRead).length;
+    res.json({ notifications: list, unreadCount });
+  });
+
+  app.post('/api/notifications/:notificationId/read', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await mutateDb((db) => {
+      const notif = db.notifications.find(
+        (n) => n.notificationId === req.params.notificationId && n.userId === req.user!.userId
+      );
+      if (notif) notif.isRead = true;
+    });
+    res.json({ success: true });
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, async (req: AuthenticatedRequest, res) => {
+    await mutateDb((db) => {
+      for (const n of db.notifications) {
+        if (n.userId === req.user!.userId) n.isRead = true;
+      }
+    });
+    res.json({ success: true });
+  });
+
+  // --- DASHBOARD, MIS & REPORTS ---
+  app.get('/api/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const isMgr = req.user!.role === 'MANAGER';
+    const tz = db.settings.timezone || DEFAULT_TIMEZONE;
+
+    const rawTasks = isMgr
+      ? db.tasks
+      : db.tasks.filter((t) => t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId);
+    const enrichedAll = enrichTasks(db, rawTasks, tz);
+
+    const preset = typeof req.query.dateRange === 'string' ? req.query.dateRange : undefined;
+    const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const customEnd = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+    const resolved = resolveDatePreset(preset, customStart, customEnd, tz);
+
+    const scoped = filterTasksForQuery(enrichedAll, {
+      startDate: resolved.start,
+      endDate: resolved.end,
+      tz,
+    });
+
+    const granularity =
+      req.query.granularity === 'weekly' || req.query.granularity === 'monthly'
+        ? req.query.granularity
+        : 'daily';
+    const heatmapMonth = typeof req.query.heatmapMonth === 'string' ? req.query.heatmapMonth : undefined;
+
+    const recentActivity = db.activityLogs
+      .filter((l) => isMgr || rawTasks.some((t) => t.taskId === l.taskId))
+      .sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1))
+      .slice(0, 15);
+
+    res.json({
+      kpis: computeDashboardKPIs(db, scoped, tz),
+      chart: computePerformanceChart(enrichedAll, granularity, tz),
+      heatmap: computeProductivityHeatmap(enrichedAll, heatmapMonth, tz),
+      recentTasks: scoped.slice(0, 8),
+      recentActivity,
+      todayDate: getTodayInTimezone(tz),
+    });
+  });
+
+  app.get('/api/mis', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const isMgr = req.user!.role === 'MANAGER';
+    const tz = db.settings.timezone || DEFAULT_TIMEZONE;
+
+    const rawTasks = isMgr
+      ? db.tasks
+      : db.tasks.filter((t) => t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId);
+    const enriched = enrichTasks(db, rawTasks, tz);
+
+    const preset = typeof req.query.dateRange === 'string' ? req.query.dateRange : undefined;
+    const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const customEnd = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+    const resolved = resolveDatePreset(preset, customStart, customEnd, tz);
+
+    const filtered = filterTasksForQuery(enriched, {
+      assignedTo: isMgr && typeof req.query.assignedTo === 'string' ? req.query.assignedTo : undefined,
+      departmentId: typeof req.query.departmentId === 'string' ? req.query.departmentId : undefined,
+      priority: typeof req.query.priority === 'string' ? req.query.priority : undefined,
+      categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
+      taskType: typeof req.query.taskType === 'string' ? req.query.taskType : undefined,
+      startDate: resolved.start,
+      endDate: resolved.end,
+      tz,
+    });
+
+    const employees = isMgr
+      ? computeEmployeePerformance(db, filtered, tz)
+      : computeEmployeePerformance(db, filtered, tz).filter((e) => e.userId === req.user!.userId);
+
+    const kpis = computeDashboardKPIs(db, filtered, tz);
+    const trends = {
+      daily: computePerformanceChart(filtered, 'daily', tz),
+      weekly: computePerformanceChart(filtered, 'weekly', tz),
+      monthly: computePerformanceChart(filtered, 'monthly', tz),
+    };
+
+    const overdueBreakdown = filtered.filter((t) => t.isOverdue);
+    const recurringTasks = filtered.filter((t) => t.isRecurring);
+
+    res.json({
+      kpis,
+      employees,
+      trends,
+      overdueTasks: overdueBreakdown,
+      recurringTasks,
+      totalFilteredTasks: filtered.length,
+    });
+  });
+
+  app.get('/api/reports/export', requireAuth, requireManager, (req, res) => {
+    const db = readDb();
+    const tz = db.settings.timezone || DEFAULT_TIMEZONE;
+    const reportType = typeof req.query.reportType === 'string' ? req.query.reportType : 'daily';
+    const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
+
+    const enriched = enrichTasks(db, db.tasks, tz);
+    const preset = typeof req.query.dateRange === 'string' ? req.query.dateRange : undefined;
+    const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const customEnd = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+
+    let effectivePreset = preset;
+    if (!effectivePreset && (reportType === 'daily' || reportType === 'weekly' || reportType === 'monthly')) {
+      effectivePreset = reportType === 'daily' ? 'today' : reportType === 'weekly' ? 'this_week' : 'this_month';
+    }
+    const resolved = resolveDatePreset(effectivePreset, customStart, customEnd, tz);
+
+    let filtered = filterTasksForQuery(enriched, {
+      assignedTo: typeof req.query.assignedTo === 'string' ? req.query.assignedTo : undefined,
+      departmentId: typeof req.query.departmentId === 'string' ? req.query.departmentId : undefined,
+      priority: typeof req.query.priority === 'string' ? req.query.priority : undefined,
+      categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
+      taskType: typeof req.query.taskType === 'string' ? req.query.taskType : undefined,
+      startDate: resolved.start,
+      endDate: resolved.end,
+      tz,
+    });
+
+    if (reportType === 'pending') {
+      filtered = filtered.filter((t) => t.status !== 'COMPLETED');
+    } else if (reportType === 'overdue') {
+      filtered = filtered.filter((t) => t.isOverdue);
+    } else if (reportType === 'recurring') {
+      filtered = filtered.filter((t) => t.isRecurring);
+    }
+
+    const employees = computeEmployeePerformance(db, filtered, tz);
+    const { buffer, contentType, filename } = generateReportBuffer({
+      reportType,
+      format,
+      tasks: filtered,
+      employees,
+    });
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(buffer);
+  });
+
+  app.get('/api/activity-logs', requireAuth, (req: AuthenticatedRequest, res) => {
+    const db = readDb();
+    const isMgr = req.user!.role === 'MANAGER';
+    const permittedTaskIds = new Set(
+      db.tasks
+        .filter((t) => isMgr || t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId)
+        .map((t) => t.taskId)
+    );
+    const logs = db.activityLogs
+      .filter((l) => isMgr || permittedTaskIds.has(l.taskId))
+      .sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1))
+      .slice(0, 100);
+    res.json({ logs });
+  });
+
+  return app;
+}

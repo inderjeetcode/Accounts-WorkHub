@@ -1,0 +1,310 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'inderjeet@maxpetz.com';
+    }
+
+    function isManager() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'MANAGER' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+      );
+    }
+
+    function isActiveUser() {
+      return isBootstrappedAdmin() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+      );
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['userId', 'fullName', 'username', 'role', 'departmentId', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'fullName', 'username', 'role', 'departmentId', 'isActive', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 64 && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && data.role in ['MANAGER', 'TEAM_MEMBER']
+        && isValidId(data.departmentId)
+        && data.isActive is bool
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidDepartment(data) {
+      return data.keys().hasAll(['departmentId', 'name', 'isActive', 'createdAt'])
+        && data.keys().hasOnly(['departmentId', 'name', 'isActive', 'createdAt'])
+        && isValidId(data.departmentId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.isActive is bool
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['categoryId', 'name', 'isActive', 'createdAt'])
+        && data.keys().hasOnly(['categoryId', 'name', 'isActive', 'createdAt'])
+        && isValidId(data.categoryId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.isActive is bool
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidRecurringRule(data) {
+      return data.keys().hasAll(['ruleId', 'title', 'assignedTo', 'createdBy', 'frequency', 'startDate', 'priority', 'categoryId', 'isLocked', 'isActive', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ruleId', 'title', 'description', 'assignedTo', 'createdBy', 'frequency', 'weekdays', 'monthlyDay', 'customIntervalDays', 'startDate', 'endDate', 'priority', 'categoryId', 'isLocked', 'isActive', 'createdAt', 'updatedAt'])
+        && isValidId(data.ruleId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && isValidId(data.assignedTo)
+        && isValidId(data.createdBy)
+        && data.frequency in ['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM']
+        && (!('weekdays' in data) || (data.weekdays is list && data.weekdays.size() <= 7 && (data.weekdays.size() == 0 || data.weekdays[0] is number)))
+        && (!('monthlyDay' in data) || (data.monthlyDay is number && data.monthlyDay >= 1 && data.monthlyDay <= 31))
+        && (!('customIntervalDays' in data) || (data.customIntervalDays is number && data.customIntervalDays >= 1 && data.customIntervalDays <= 365))
+        && data.startDate is string && data.startDate.size() == 10 && data.startDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && (!('endDate' in data) || (data.endDate is string && data.endDate.size() <= 10))
+        && data.priority in ['URGENT', 'HIGH', 'MEDIUM', 'LOW']
+        && isValidId(data.categoryId)
+        && data.isLocked is bool
+        && data.isActive is bool
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['taskId', 'title', 'assignedTo', 'createdBy', 'categoryId', 'priority', 'status', 'isRecurring', 'frequency', 'isLocked', 'startDate', 'dueDate', 'originalDueDate', 'carriedForwardCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['taskId', 'title', 'description', 'assignedTo', 'createdBy', 'categoryId', 'priority', 'status', 'isRecurring', 'recurringRuleId', 'frequency', 'isLocked', 'startDate', 'dueDate', 'originalDueDate', 'carriedForwardCount', 'completedAt', 'completedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.taskId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && isValidId(data.assignedTo)
+        && isValidId(data.createdBy)
+        && isValidId(data.categoryId)
+        && data.priority in ['URGENT', 'HIGH', 'MEDIUM', 'LOW']
+        && data.status in ['TO_DO', 'IN_PROGRESS', 'COMPLETED']
+        && data.isRecurring is bool
+        && (!('recurringRuleId' in data) || (data.recurringRuleId is string && data.recurringRuleId.size() <= 128))
+        && data.frequency in ['ONE_TIME', 'DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM']
+        && data.isLocked is bool
+        && data.startDate is string && data.startDate.size() == 10 && data.startDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.dueDate is string && data.dueDate.size() == 10 && data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.originalDueDate is string && data.originalDueDate.size() == 10 && data.originalDueDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.carriedForwardCount is number && data.carriedForwardCount >= 0
+        && (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64))
+        && (!('completedBy' in data) || (data.completedBy is string && data.completedBy.size() <= 128))
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidTaskInstance(data) {
+      return data.keys().hasAll(['instanceId', 'recurringRuleId', 'taskId', 'scheduledDate', 'currentDueDate', 'originalDueDate', 'assignedTo', 'status', 'carriedForwardCount', 'createdAt'])
+        && data.keys().hasOnly(['instanceId', 'recurringRuleId', 'taskId', 'scheduledDate', 'currentDueDate', 'originalDueDate', 'assignedTo', 'status', 'carriedForwardCount', 'completedAt', 'createdAt'])
+        && isValidId(data.instanceId)
+        && isValidId(data.recurringRuleId)
+        && isValidId(data.taskId)
+        && data.scheduledDate is string && data.scheduledDate.size() == 10
+        && data.currentDueDate is string && data.currentDueDate.size() == 10
+        && data.originalDueDate is string && data.originalDueDate.size() == 10
+        && isValidId(data.assignedTo)
+        && data.status in ['TO_DO', 'IN_PROGRESS', 'COMPLETED']
+        && data.carriedForwardCount is number && data.carriedForwardCount >= 0
+        && (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64))
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidTaskComment(data) {
+      return data.keys().hasAll(['commentId', 'taskId', 'userId', 'userName', 'message', 'createdAt'])
+        && data.keys().hasOnly(['commentId', 'taskId', 'instanceId', 'userId', 'userName', 'message', 'createdAt'])
+        && isValidId(data.commentId)
+        && isValidId(data.taskId)
+        && (!('instanceId' in data) || (data.instanceId is string && data.instanceId.size() <= 128))
+        && isValidId(data.userId)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['logId', 'taskId', 'userId', 'userName', 'action', 'timestamp'])
+        && data.keys().hasOnly(['logId', 'taskId', 'instanceId', 'userId', 'userName', 'action', 'changes', 'timestamp'])
+        && isValidId(data.logId)
+        && isValidId(data.taskId)
+        && (!('instanceId' in data) || (data.instanceId is string && data.instanceId.size() <= 128))
+        && isValidId(data.userId)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && (!('changes' in data) || (data.changes is string && data.changes.size() <= 1000))
+        && data.timestamp is string && data.timestamp.size() <= 64;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['notificationId', 'userId', 'title', 'message', 'type', 'isRead', 'createdAt'])
+        && data.keys().hasOnly(['notificationId', 'userId', 'title', 'message', 'type', 'taskId', 'isRead', 'createdAt'])
+        && isValidId(data.notificationId)
+        && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.type is string && data.type.size() >= 1 && data.type.size() <= 64
+        && (!('taskId' in data) || (data.taskId is string && data.taskId.size() <= 128))
+        && data.isRead is bool
+        && data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['workspaceName', 'timezone', 'defaultTheme', 'autoRolloverEnabled', 'updatedAt'])
+        && data.keys().hasOnly(['workspaceName', 'timezone', 'defaultTheme', 'autoRolloverEnabled', 'updatedAt'])
+        && data.workspaceName is string && data.workspaceName.size() >= 1 && data.workspaceName.size() <= 120
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 64
+        && data.defaultTheme in ['light', 'dark']
+        && data.autoRolloverEnabled is bool
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isManager() || request.auth.uid == userId);
+      allow list: if isSignedIn() && (isManager() || existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming()) && isManager() && incoming().userId == userId;
+      allow update: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming()) && isManager() && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt;
+      allow delete: if false;
+    }
+
+    match /userSecrets/{userId} {
+      allow read, write: if false;
+    }
+
+    match /departments/{departmentId} {
+      allow get: if isValidId(departmentId) && isActiveUser();
+      allow list: if (isActiveUser() && existing().isActive == true) || isManager();
+      allow create: if isValidId(departmentId) && isValidDepartment(incoming()) && isManager();
+      allow update: if isValidId(departmentId) && isValidDepartment(incoming()) && isManager() && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(departmentId) && isManager();
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && isActiveUser();
+      allow list: if (isActiveUser() && existing().isActive == true) || isManager();
+      allow create: if isValidId(categoryId) && isValidCategory(incoming()) && isManager();
+      allow update: if isValidId(categoryId) && isValidCategory(incoming()) && isManager() && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(categoryId) && isManager();
+    }
+
+    match /recurringRules/{ruleId} {
+      allow get: if isValidId(ruleId) && isActiveUser() && (isManager() || existing().assignedTo == request.auth.uid);
+      allow list: if isActiveUser() && (isManager() || existing().assignedTo == request.auth.uid);
+      allow create: if isValidId(ruleId) && isValidRecurringRule(incoming()) && isManager() && exists(/databases/$(database)/documents/users/$(incoming().assignedTo));
+      allow update: if isValidId(ruleId) && isValidRecurringRule(incoming()) && isManager() && incoming().createdAt == existing().createdAt && incoming().createdBy == existing().createdBy;
+      allow delete: if isValidId(ruleId) && isManager();
+    }
+
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isActiveUser() && (isManager() || existing().assignedTo == request.auth.uid || existing().createdBy == request.auth.uid);
+      allow list: if isActiveUser() && (isManager() || existing().assignedTo == request.auth.uid || existing().createdBy == request.auth.uid);
+      allow create: if isValidId(taskId) && isValidTask(incoming()) && isActiveUser() && (
+        isManager() || (
+          incoming().assignedTo == request.auth.uid &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().isRecurring == false &&
+          incoming().isLocked == false
+        )
+      );
+      allow update: if isValidId(taskId) && isValidTask(incoming()) && isActiveUser() && (
+        isManager() || (
+          existing().assignedTo == request.auth.uid &&
+          existing().status != 'COMPLETED' &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().taskId == existing().taskId &&
+          (
+            (existing().isLocked == true && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'completedBy', 'updatedAt'])) ||
+            (existing().isLocked == false && existing().createdBy == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'priority', 'categoryId', 'dueDate', 'status', 'completedAt', 'completedBy', 'updatedAt']))
+          )
+        )
+      );
+      allow delete: if isValidId(taskId) && isActiveUser() && (
+        isManager() || (existing().isLocked == false && existing().isRecurring == false && existing().createdBy == request.auth.uid)
+      );
+    }
+
+    match /taskInstances/{instanceId} {
+      allow get: if isValidId(instanceId) && isActiveUser() && (isManager() || existing().assignedTo == request.auth.uid);
+      allow list: if isActiveUser() && (isManager() || existing().assignedTo == request.auth.uid);
+      allow create: if isValidId(instanceId) && isValidTaskInstance(incoming()) && isManager();
+      allow update: if isValidId(instanceId) && isValidTaskInstance(incoming()) && isActiveUser() && (
+        isManager() || (
+          existing().assignedTo == request.auth.uid &&
+          existing().status != 'COMPLETED' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt'])
+        )
+      );
+      allow delete: if isValidId(instanceId) && isManager();
+    }
+
+    match /taskComments/{commentId} {
+      allow get: if isValidId(commentId) && isActiveUser() && (
+        isManager() ||
+        get(/databases/$(database)/documents/tasks/$(existing().taskId)).data.assignedTo == request.auth.uid ||
+        get(/databases/$(database)/documents/tasks/$(existing().taskId)).data.createdBy == request.auth.uid
+      );
+      allow list: if isActiveUser() && (isManager() || existing().userId == request.auth.uid);
+      allow create: if isValidId(commentId) && isValidTaskComment(incoming()) && isActiveUser() && incoming().userId == request.auth.uid && exists(/databases/$(database)/documents/tasks/$(incoming().taskId));
+      allow update: if false;
+      allow delete: if isValidId(commentId) && isManager();
+    }
+
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && isActiveUser() && (
+        isManager() ||
+        get(/databases/$(database)/documents/tasks/$(existing().taskId)).data.assignedTo == request.auth.uid
+      );
+      allow list: if isActiveUser() && (isManager() || existing().userId == request.auth.uid);
+      allow create: if isValidId(logId) && isValidActivityLog(incoming()) && isActiveUser() && incoming().userId == request.auth.uid && exists(/databases/$(database)/documents/tasks/$(incoming().taskId));
+      allow update, delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isActiveUser() && (isManager() || existing().userId == request.auth.uid);
+      allow list: if isActiveUser() && (isManager() || existing().userId == request.auth.uid);
+      allow create: if isValidId(notificationId) && isValidNotification(incoming()) && isManager();
+      allow update: if isValidId(notificationId) && isValidNotification(incoming()) && isActiveUser() && existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isValidId(notificationId) && isManager();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveUser();
+      allow list: if isActiveUser() && existing().workspaceName is string;
+      allow create, update: if isValidId(settingId) && isValidSettings(incoming()) && isManager();
+      allow delete: if false;
+    }
+  }
+}

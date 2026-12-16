@@ -1,0 +1,6 @@
+{
+  "name": "Accounts WorkHub",
+  "description": "Complete task management, recurring workflow engine, and team performance MIS portal for Accounts Departments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

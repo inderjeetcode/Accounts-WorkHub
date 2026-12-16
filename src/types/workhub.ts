@@ -1,0 +1,222 @@
+export type UserRole = 'MANAGER' | 'TEAM_MEMBER';
+export type TaskPriority = 'URGENT' | 'HIGH' | 'MEDIUM' | 'LOW';
+export type TaskStatus = 'TO_DO' | 'IN_PROGRESS' | 'COMPLETED';
+export type TaskFrequency = 'ONE_TIME' | 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
+export type RecurrenceFrequency = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
+export type ThemePreference = 'light' | 'dark';
+
+export interface UserProfile {
+  userId: string;
+  fullName: string;
+  username: string;
+  role: UserRole;
+  departmentId: string;
+  isActive: boolean;
+  themePreference?: ThemePreference;
+  notificationsEnabled?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserSecret {
+  userId: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+export interface Department {
+  departmentId: string;
+  name: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface Category {
+  categoryId: string;
+  name: string;
+  color: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface RecurringRule {
+  ruleId: string;
+  title: string;
+  description: string;
+  assignedTo: string;
+  createdBy: string;
+  frequency: RecurrenceFrequency;
+  weekdays: number[]; // 0=Sun..6=Sat
+  monthlyDay?: number;
+  customIntervalDays?: number;
+  startDate: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD
+  priority: TaskPriority;
+  categoryId: string;
+  isLocked: boolean;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskItem {
+  taskId: string;
+  title: string;
+  description: string;
+  assignedTo: string;
+  createdBy: string;
+  categoryId: string;
+  priority: TaskPriority;
+  status: TaskStatus;
+  isRecurring: boolean;
+  recurringRuleId?: string;
+  instanceId?: string;
+  frequency: TaskFrequency;
+  isLocked: boolean;
+  startDate: string; // YYYY-MM-DD
+  dueDate: string; // YYYY-MM-DD (shifts on carry-forward)
+  originalDueDate: string; // YYYY-MM-DD (preserved original schedule)
+  carriedForwardCount: number;
+  lastRolledOverDate?: string;
+  completedAt?: string;
+  completedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskView extends TaskItem {
+  assignedToName: string;
+  createdByName: string;
+  categoryName: string;
+  categoryColor: string;
+  departmentId: string;
+  departmentName: string;
+  isOverdue: boolean;
+  isCarriedForward: boolean;
+  commentsCount: number;
+}
+
+export interface TaskInstance {
+  instanceId: string;
+  recurringRuleId: string;
+  taskId: string;
+  scheduledDate: string;
+  currentDueDate: string;
+  originalDueDate: string;
+  assignedTo: string;
+  status: TaskStatus;
+  carriedForwardCount: number;
+  lastRolledOverDate?: string;
+  completedAt?: string;
+  createdAt: string;
+}
+
+export interface TaskComment {
+  commentId: string;
+  taskId: string;
+  instanceId?: string;
+  userId: string;
+  userName: string;
+  userRole: UserRole;
+  message: string;
+  createdAt: string;
+}
+
+export type ActivityAction =
+  | 'TASK_CREATED'
+  | 'TASK_ASSIGNED'
+  | 'TASK_EDITED'
+  | 'PRIORITY_CHANGED'
+  | 'EMPLOYEE_REASSIGNED'
+  | 'TASK_LOCKED'
+  | 'TASK_UNLOCKED'
+  | 'TASK_STARTED'
+  | 'WORK_UPDATE_ADDED'
+  | 'TASK_CARRIED_FORWARD'
+  | 'TASK_COMPLETED'
+  | 'TASK_REOPENED'
+  | 'TASK_RESCHEDULED'
+  | 'TASK_DELETED';
+
+export interface ActivityLog {
+  logId: string;
+  taskId: string;
+  taskTitle?: string;
+  instanceId?: string;
+  userId: string;
+  userName: string;
+  action: ActivityAction;
+  changes: string;
+  timestamp: string;
+}
+
+export interface AppNotification {
+  notificationId: string;
+  userId: string;
+  title: string;
+  message: string;
+  type:
+    | 'TASK_ASSIGNED'
+    | 'PRIORITY_CHANGED'
+    | 'DUE_DATE_CHANGED'
+    | 'TASK_OVERDUE'
+    | 'TASK_CARRIED_FORWARD'
+    | 'COMMENT_ADDED'
+    | 'TASK_COMPLETED'
+    | 'TASK_REASSIGNED';
+  taskId?: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface WorkspaceSettings {
+  workspaceName: string;
+  timezone: string;
+  defaultTheme: ThemePreference;
+  autoRolloverEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface EmployeeStats extends UserProfile {
+  departmentName: string;
+  totalTasks: number;
+  completedTasks: number;
+  pendingTasks: number;
+  inProgressTasks: number;
+  overdueTasks: number;
+  onTimeCompleted: number;
+  carriedForwardTasks: number;
+  completionRate: number;
+  onTimeRate: number;
+  avgCompletionHours: number;
+}
+
+export interface DashboardKPIs {
+  totalTasks: number;
+  completedTasks: number;
+  overdueTasks: number;
+  upcomingTasks: number;
+  inProgressTasks: number;
+  pendingTasks: number;
+  todaysTasks: number;
+  todaysCompleted: number;
+  carriedForwardTasks: number;
+  activeEmployees: number;
+  completionRate: number;
+  onTimeRate: number;
+}
+
+export interface PerformanceChartPoint {
+  label: string;
+  dateKey: string;
+  assigned: number;
+  completed: number;
+  pending: number;
+}
+
+export interface HeatmapDay {
+  date: string;
+  completedCount: number;
+  totalCount: number;
+  intensity: 0 | 1 | 2 | 3 | 4;
+}
