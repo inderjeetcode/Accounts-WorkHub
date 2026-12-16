@@ -28,6 +28,14 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const API_BASE_URL = RAW_API_BASE.replace(/\/api$/i, '');
+
+function buildApiUrl(path: string): string {
+  const normalizedPath = (path.startsWith('/') ? path : `/${path}`).replace(/^\/api\/api(\/|$)/, '/api$1');
+  return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'WorkHub');
@@ -38,7 +46,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(buildApiUrl(path), {
     ...options,
     headers,
     credentials: 'include',
@@ -354,7 +362,7 @@ export const api = {
     });
     const headers = new Headers();
     if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
-    const res = await fetch(`/api/reports/export?${qs.toString()}`, {
+    const res = await fetch(buildApiUrl(`/api/reports/export?${qs.toString()}`), {
       headers,
       credentials: 'include',
     });

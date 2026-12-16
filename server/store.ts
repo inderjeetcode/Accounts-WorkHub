@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   ActivityLog,
@@ -89,6 +90,9 @@ let writeQueue: Promise<void> = Promise.resolve();
 export function getDataFilePath(): string {
   if (process.env.WORKHUB_DATA_PATH) {
     return path.resolve(process.env.WORKHUB_DATA_PATH);
+  }
+  if (process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return path.join(os.tmpdir(), 'accounts-workhub', 'workhub-db.json');
   }
   return path.resolve(process.cwd(), '.data', 'workhub-db.json');
 }

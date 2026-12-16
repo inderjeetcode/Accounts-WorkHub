@@ -440,4 +440,98 @@ describe('Accounts WorkHub End-to-End Integration Suite', () => {
     assert.equal(xlsxRes.status, 200);
     assert.ok(xlsxRes.buffer.length > 500);
   });
+
+  it('7. Netlify Function handler routes /.netlify/functions/api/* and /api/* login requests cleanly', async () => {
+    const { handler } = await import('../netlify/functions/api.ts');
+
+    const invokeNetlify = async (
+      reqPath: string,
+      method: string,
+      body?: unknown,
+      headers: Record<string, string> = {}
+    ) => {
+      const event = {
+        httpMethod: method,
+        path: reqPath,
+        headers: {
+          host: 'accountsworkhub.netlify.app',
+          'x-requested-with': 'WorkHub',
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          ...headers,
+        },
+        queryStringParameters: null,
+        body: body !== undefined ? JSON.stringify(body) : null,
+        isBase64Encoded: false,
+      };
+      const context = { callbackWaitsForEmptyEventLoop: false };
+      const res = (await handler(event, context)) as {
+        statusCode: number;
+        headers?: Record<string, string>;
+        multiValueHeaders?: Record<string, string[]>;
+        body: string;
+      };
+      return {
+        status: res.statusCode,
+        headers: res.headers ?? {},
+        multiValueHeaders: res.multiValueHeaders ?? {},
+        json: res.body ? JSON.parse(res.body) : null,
+      };
+    };
+
+    // 1. Rewritten Netlify function path: GET /.netlify/functions/api/health and stripped /health
+    const healthRewritten = await invokeNetlify('/.netlify/functions/api/health', 'GET');
+    assert.equal(healthRewritten.status, 200);
+    assert.equal(healthRewritten.json.status, 'ok');
+
+    const healthStripped = await invokeNetlify('/health', 'GET');
+    assert.equal(healthStripped.status, 200);
+    assert.equal(healthStripped.json.status, 'ok');
+
+    // 2. Rewritten Netlify function path: GET /.netlify/functions/api/auth/bootstrap-status
+    const bootRes = await invokeNetlify('/.netlify/functions/api/auth/bootstrap-status', 'GET');
+    assert.equal(bootRes.status, 200);
+    assert.equal(bootRes.json.needsSetup, false);
+
+    // 3. Rewritten Netlify function path: POST /.netlify/functions/api/auth/login
+    const loginRewritten = await invokeNetlify('/.netlify/functions/api/auth/login', 'POST', {
+      username: 'mgr.accounts',
+      password: 'StrongPassword123!',
+    });
+    assert.equal(loginRewritten.status, 200);
+    assert.equal(loginRewritten.json.user.username, 'mgr.accounts');
+    assert.equal(loginRewritten.json.user.role, 'MANAGER');
+    assert.ok(typeof loginRewritten.json.token === 'string' && loginRewritten.json.token.includes('.'));
+
+    // 4. Direct /api/* path: POST /api/auth/login
+    const loginDirect = await invokeNetlify('/api/auth/login', 'POST', {
+      username: 'emp.alpha',
+      password: 'AlphaPass123',
+    });
+    assert.equal(loginDirect.status, 200);
+    assert.equal(loginDirect.json.user.username, 'emp.alpha');
+    assert.equal(loginDirect.json.user.role, 'TEAM_MEMBER');
+    assert.ok(typeof loginDirect.json.token === 'string' && loginDirect.json.token.includes('.'));
+
+    // 5. Duplicate /api/api/* prefix fallback still resolves cleanly
+    const loginDuplicate = await invokeNetlify('/api/api/auth/login', 'POST', {
+      username: 'emp.alpha',
+      password: 'AlphaPass123',
+    });
+    assert.equal(loginDuplicate.status, 200);
+    assert.equal(loginDuplicate.json.user.username, 'emp.alpha');
+
+    // 6. Invalid credentials via Netlify function return 401 JSON (never HTML 404)
+    const badLogin = await invokeNetlify('/.netlify/functions/api/auth/login', 'POST', {
+      username: 'emp.alpha',
+      password: 'WrongPassword!',
+    });
+    assert.equal(badLogin.status, 401);
+    assert.equal(badLogin.json.error, 'Invalid username or password.');
+
+    // 7. Unknown /api route returns JSON 404 (never HTML)
+    const missingRoute = await invokeNetlify('/api/does-not-exist', 'GET');
+    assert.equal(missingRoute.status, 404);
+    assert.equal(missingRoute.json.error, 'API endpoint not found.');
+  });
 });
+

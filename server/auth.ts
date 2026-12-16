@@ -86,7 +86,12 @@ export function revokeSessionToken(token: string): void {
 }
 
 export function setSessionCookie(res: Response, token: string): void {
-  const isHttps = Boolean(process.env.APP_URL?.startsWith('https://') || process.env.NODE_ENV === 'production');
+  const isHttps = Boolean(
+    process.env.NETLIFY ||
+      process.env.URL?.startsWith('https://') ||
+      process.env.APP_URL?.startsWith('https://') ||
+      process.env.NODE_ENV === 'production'
+  );
   if (isHttps) {
     res.setHeader(
       'Set-Cookie',
@@ -101,7 +106,12 @@ export function setSessionCookie(res: Response, token: string): void {
 }
 
 export function clearSessionCookie(res: Response): void {
-  const isHttps = Boolean(process.env.APP_URL?.startsWith('https://') || process.env.NODE_ENV === 'production');
+  const isHttps = Boolean(
+    process.env.NETLIFY ||
+      process.env.URL?.startsWith('https://') ||
+      process.env.APP_URL?.startsWith('https://') ||
+      process.env.NODE_ENV === 'production'
+  );
   if (isHttps) {
     res.setHeader(
       'Set-Cookie',

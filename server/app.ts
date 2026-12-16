@@ -90,6 +90,21 @@ export async function ensureBootstrapManagerFromEnv(): Promise<void> {
 export function createApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Normalize Netlify Functions rewrite prefix (/.netlify/functions/api/* -> /api/*) and prevent duplicate /api/api/*
+  app.use((req, _res, next) => {
+    if (req.url === '/.netlify/functions/api' || req.url.startsWith('/.netlify/functions/api/')) {
+      const rest = req.url.slice('/.netlify/functions/api'.length);
+      req.url = `/api${rest}`;
+    } else if (req.url.startsWith('/.netlify/functions/api?')) {
+      req.url = `/api${req.url.slice('/.netlify/functions/api'.length)}`;
+    }
+    if (req.url === '/api/api' || req.url.startsWith('/api/api/') || req.url.startsWith('/api/api?')) {
+      req.url = req.url.slice('/api'.length);
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '1mb' }));
   app.use(cookieParser());
   app.use('/api', verifyCsrfForCookieMutations);
@@ -1604,6 +1619,10 @@ export function createApp(): Express {
       .sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1))
       .slice(0, 100);
     res.json({ logs });
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   return app;
