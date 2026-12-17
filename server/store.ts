@@ -218,7 +218,8 @@ async function withRetry<T>(operationName: string, fn: () => Promise<T>, maxAtte
         throw err;
       }
       if (!isTransientFirestoreError(err) || attempt === maxAttempts) {
-        console.error(`[FirestoreStore] ${operationName} failed (attempt ${attempt}/${maxAttempts}):`, err);
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[FirestoreStore] ${operationName} failed (attempt ${attempt}/${maxAttempts}): ${msg}`);
         throw new DatabaseUnavailableError(
           `Firestore ${operationName} failed: ${err instanceof Error ? err.message : 'Unknown database error'}`,
           err
