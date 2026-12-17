@@ -16,8 +16,6 @@ import {
   DEFAULT_WORKSPACE_ID,
   DatabaseConfigurationError,
   DatabaseUnavailableError,
-  EXPECTED_FIREBASE_PROJECT_ID,
-  EXPECTED_FIRESTORE_DATABASE_ID,
   getAdminFirestore,
   resolveFirebaseConfig,
 } from './firebaseAdmin.ts';
@@ -465,8 +463,8 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
 
   return {
     mode: 'test-memory',
-    projectId: EXPECTED_FIREBASE_PROJECT_ID,
-    databaseId: EXPECTED_FIRESTORE_DATABASE_ID,
+    projectId: 'inmemory-test-project',
+    databaseId: 'inmemory-default',
     _dumpCollections() {
       return store;
     },
@@ -548,8 +546,8 @@ export function getActiveStoreInfo(): {
       workspaceId: activeWorkspaceId,
     };
   }
-  let resolvedProject = process.env.FIREBASE_PROJECT_ID?.trim() || EXPECTED_FIREBASE_PROJECT_ID;
-  let resolvedDb = process.env.FIRESTORE_DATABASE_ID?.trim() || EXPECTED_FIRESTORE_DATABASE_ID;
+  let resolvedProject = process.env.FIREBASE_PROJECT_ID?.trim() || 'unconfigured';
+  let resolvedDb = process.env.FIRESTORE_DATABASE_ID?.trim() || 'default';
   try {
     const cfg = resolveFirebaseConfig();
     resolvedProject = cfg.projectId;

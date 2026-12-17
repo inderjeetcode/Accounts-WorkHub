@@ -7,8 +7,6 @@ import { createApp } from '../server/app.ts';
 import {
   DatabaseConfigurationError,
   DatabaseUnavailableError,
-  EXPECTED_FIREBASE_PROJECT_ID,
-  EXPECTED_FIRESTORE_DATABASE_ID,
   resetAdminFirestoreForTests,
   resolveFirebaseConfig,
 } from '../server/firebaseAdmin.ts';
@@ -69,7 +67,7 @@ async function apiCall(
 }
 
 describe('Firebase Admin Configuration & Error Safeguards', () => {
-  it('validates accounts-workhub-prod, (default), escaped private_key newlines, and rejects legacy project', () => {
+  it('resolves projectId from service account JSON, unescapes private_key newlines, and fails on missing JSON', () => {
     const prevEnv = {
       FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
       FIRESTORE_DATABASE_ID: process.env.FIRESTORE_DATABASE_ID,
@@ -77,41 +75,36 @@ describe('Firebase Admin Configuration & Error Safeguards', () => {
     };
 
     try {
-      process.env.FIREBASE_PROJECT_ID = 'accounts-workhub-prod';
-      process.env.FIRESTORE_DATABASE_ID = '(default)';
+      process.env.FIREBASE_PROJECT_ID = 'sample-workhub-test-project';
+      process.env.FIRESTORE_DATABASE_ID = 'sample-custom-db';
       process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
         type: 'service_account',
-        project_id: 'accounts-workhub-prod',
-        client_email: 'firebase-adminsdk@accounts-workhub-prod.iam.gserviceaccount.com',
+        project_id: 'sample-workhub-test-project',
+        client_email: 'firebase-adminsdk@sample-workhub-test-project.iam.gserviceaccount.com',
         private_key: '-----BEGIN PRIVATE KEY-----\\nABC123\\n-----END PRIVATE KEY-----\\n',
       });
 
       const cfg = resolveFirebaseConfig();
-      assert.equal(cfg.projectId, EXPECTED_FIREBASE_PROJECT_ID);
-      assert.equal(cfg.databaseId, EXPECTED_FIRESTORE_DATABASE_ID);
+      assert.equal(cfg.projectId, 'sample-workhub-test-project');
+      assert.equal(cfg.databaseId, 'sample-custom-db');
       assert.equal(
         cfg.serviceAccount.private_key,
         '-----BEGIN PRIVATE KEY-----\nABC123\n-----END PRIVATE KEY-----\n'
       );
 
-      // Service account for standard user project (e.g. workhub-37b33) resolves cleanly even if FIREBASE_PROJECT_ID differs
-      process.env.FIREBASE_PROJECT_ID = 'accounts-workhub-prod';
+      // Service account project_id takes precedence if FIREBASE_PROJECT_ID differs
+      process.env.FIREBASE_PROJECT_ID = 'sample-other-project';
       process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
         type: 'service_account',
-        project_id: 'workhub-37b33',
-        client_email: 'firebase-adminsdk@workhub-37b33.iam.gserviceaccount.com',
+        project_id: 'sample-alt-project-123',
+        client_email: 'firebase-adminsdk@sample-alt-project-123.iam.gserviceaccount.com',
         private_key: '-----BEGIN PRIVATE KEY-----\\nXYZ789\\n-----END PRIVATE KEY-----\\n',
       });
       const userProjectCfg = resolveFirebaseConfig();
-      assert.equal(userProjectCfg.projectId, 'workhub-37b33');
+      assert.equal(userProjectCfg.projectId, 'sample-alt-project-123');
 
-      // Must strictly refuse old AI Studio Firebase project
-      process.env.FIREBASE_PROJECT_ID = 'gen-lang-client-0373607863';
-      assert.throws(() => resolveFirebaseConfig(), DatabaseConfigurationError);
-
-      // Must refuse non-default Firestore DB on Spark plan
-      process.env.FIREBASE_PROJECT_ID = 'workhub-37b33';
-      process.env.FIRESTORE_DATABASE_ID = 'ai-studio-db';
+      // Missing service account JSON fails fast with DatabaseConfigurationError
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
       assert.throws(() => resolveFirebaseConfig(), DatabaseConfigurationError);
     } finally {
       if (prevEnv.FIREBASE_PROJECT_ID === undefined) delete process.env.FIREBASE_PROJECT_ID;
@@ -705,8 +698,8 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
     // Manager exports full workspace JSON backup
     const mgrBackup = await apiCall('/api/backup/export', { token: managerToken });
     assert.equal(mgrBackup.status, 200);
-    assert.equal(mgrBackup.json.projectId, 'accounts-workhub-prod');
-    assert.equal(mgrBackup.json.databaseId, '(default)');
+    assert.equal(mgrBackup.json.projectId, 'inmemory-test-project');
+    assert.equal(mgrBackup.json.databaseId, 'inmemory-default');
     assert.ok(mgrBackup.json.counts.users >= 4);
     assert.ok(mgrBackup.json.counts.tasks >= 5);
     assert.ok(mgrBackup.json.counts.recurringRules >= 3);
@@ -728,14 +721,14 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
       assert.equal(isoBoot.status, 200);
       assert.equal(isoBoot.json.needsSetup, true);
     } finally {
-      setWorkspaceIdForTests('accounts_workhub_default');
+      setWorkspaceIdForTests('workhub_default');
     }
 
     // DB outage returns HTTP 503 JSON — NEVER silently returns needsSetup:true or empty data
     setStoreDriverForTests({
       mode: 'firebase-admin',
-      projectId: 'accounts-workhub-prod',
-      databaseId: '(default)',
+      projectId: 'sample-test-project',
+      databaseId: 'inmemory-default',
       async listCollection() {
         throw new DatabaseUnavailableError('Simulated Firestore outage');
       },
@@ -762,8 +755,8 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
 
       setStoreDriverForTests({
         mode: 'test-memory',
-        projectId: 'accounts-workhub-prod',
-        databaseId: '(default)',
+        projectId: 'sample-test-project',
+        databaseId: 'inmemory-default',
         async listCollection() {
           throw new DatabaseUnavailableError('Simulated Firestore outage');
         },

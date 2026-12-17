@@ -124,12 +124,16 @@ export function createApp(): Express {
   app.use(cookieParser());
   app.use('/api', verifyCsrfForCookieMutations);
 
-  // Healthcheck (verifies Firestore connection and project configuration)
+  // Healthcheck (verifies Firestore connection without exposing internal project identifiers)
   app.get(
     '/api/health',
     asyncHandler(async (_req, res) => {
       const dbHealth = await checkDatabaseHealth();
-      res.json({ status: 'ok', timezone: DEFAULT_TIMEZONE, database: dbHealth });
+      res.json({
+        status: 'ok',
+        timezone: DEFAULT_TIMEZONE,
+        database: { ok: dbHealth.ok, mode: dbHealth.mode },
+      });
     })
   );
 

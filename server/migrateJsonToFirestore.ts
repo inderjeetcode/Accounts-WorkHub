@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_WORKSPACE_ID,
-  EXPECTED_FIREBASE_PROJECT_ID,
   getAdminFirestore,
   resolveFirebaseConfig,
 } from './firebaseAdmin.ts';
@@ -73,10 +72,7 @@ export async function migrateLocalJsonToFirestore(options: {
     return { summary, createdCounts, skippedExistingCounts };
   }
 
-  const cfg = resolveFirebaseConfig();
-  if (cfg.projectId !== EXPECTED_FIREBASE_PROJECT_ID) {
-    throw new Error(`Refusing migration to unexpected project ${cfg.projectId}`);
-  }
+  resolveFirebaseConfig();
   const db = getAdminFirestore();
 
   const writeIfMissing = async (col: string, id: string, payload: Record<string, unknown>) => {
