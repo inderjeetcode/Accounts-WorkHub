@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, ShieldCheck, UserPlus } from 'lucide-react';
+import { Eye, EyeOff, Lock, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export const LoginScreen: React.FC = () => {
-  const { needsSetup, login, setupManager } = useAuth();
+  const { needsSetup, dbError, sessionMessage, login, setupManager, retryBootstrap } = useAuth();
   const [fullName, setFullName] = useState('');
   const [workspaceName, setWorkspaceName] = useState('Accounts WorkHub');
   const [username, setUsername] = useState('');
@@ -103,6 +103,27 @@ export const LoginScreen: React.FC = () => {
               </p>
             </div>
 
+            {sessionMessage && !dbError && (
+              <div className="mb-5 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-sm text-amber-800 dark:text-amber-300">
+                {sessionMessage}
+              </div>
+            )}
+
+            {dbError && (
+              <div className="mb-5 px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-sm text-red-700 dark:text-red-300 space-y-2">
+                <div className="font-semibold">Database Connection Unavailable</div>
+                <div className="text-xs leading-relaxed">{dbError}</div>
+                <button
+                  type="button"
+                  onClick={() => retryBootstrap()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry Connection
+                </button>
+              </div>
+            )}
+
             {error && (
               <div className="mb-5 px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-sm text-red-700 dark:text-red-300">
                 {error}
@@ -200,7 +221,7 @@ export const LoginScreen: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || Boolean(dbError)}
                 className="w-full mt-2 py-2.5 px-4 rounded-xl bg-[#6652ED] hover:bg-[#5142B9] disabled:opacity-60 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2 shadow-sm"
               >
                 {needsSetup && <UserPlus className="w-4 h-4" />}

@@ -1,5 +1,6 @@
 import serverless from 'serverless-http';
 import { createApp, ensureBootstrapManagerFromEnv } from '../../server/app.ts';
+import { DatabaseConfigurationError, DatabaseUnavailableError } from '../../server/firebaseAdmin.ts';
 import { runRecurrenceRollover } from '../../server/recurrence.ts';
 import { mutateDb } from '../../server/store.ts';
 
@@ -49,7 +50,18 @@ function normalizeEventPath(event: unknown): unknown {
 }
 
 export const handler = async (event: unknown, context: unknown) => {
-  await ensureInitialized();
+  try {
+    await ensureInitialized();
+  } catch (err) {
+    if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
+      return {
+        statusCode: 503,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ error: err.message, code: err.name }),
+      };
+    }
+    throw err;
+  }
   const normalizedEvent = normalizeEventPath(event);
   return serverlessHandler(
     normalizedEvent as Parameters<typeof serverlessHandler>[0],

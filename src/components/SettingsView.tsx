@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Download, Plus } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 
@@ -71,6 +71,17 @@ export const SettingsView: React.FC = () => {
       setFeedback('Your password has been updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not change password.');
+    }
+  };
+
+  const handleDownloadBackup = async () => {
+    setError(null);
+    setFeedback(null);
+    try {
+      await api.downloadBackupJson();
+      setFeedback('Workspace JSON backup downloaded.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export workspace backup.');
     }
   };
 
@@ -324,6 +335,23 @@ export const SettingsView: React.FC = () => {
                 ))}
               </div>
             </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="font-display text-base font-bold">Workspace Database Backup (JSON)</h2>
+              <p className="text-xs text-[#85839A] dark:text-[#A3A0BC] mt-1">
+                Download a complete snapshot of departments, categories, team profiles, tasks, recurring rules, comments, notifications, and activity logs. Password hashes are excluded for security.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadBackup}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#6652ED] hover:bg-[#5142B9] text-white text-xs font-semibold shrink-0 transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              Export JSON Backup
+            </button>
           </div>
         </>
       )}

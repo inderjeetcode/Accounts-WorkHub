@@ -10,12 +10,21 @@ const BCRYPT_ROUNDS = 10;
 
 // In-memory runtime secret fallback when SESSION_SECRET env var is unset
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let warnedMissingSessionSecret = false;
 const revokedTokens = new Set<string>();
 
 function getSigningSecret(): string {
-  return process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : EPHEMERAL_SECRET;
+  const secret = process.env.SESSION_SECRET;
+  if (secret && secret.length >= 16) {
+    return secret;
+  }
+  if (process.env.NETLIFY && !warnedMissingSessionSecret) {
+    warnedMissingSessionSecret = true;
+    console.warn(
+      '[WorkHub Auth] SESSION_SECRET is missing or under 16 chars; sessions will invalidate on serverless cold starts.'
+    );
+  }
+  return EPHEMERAL_SECRET;
 }
 
 export interface SessionPayload {
@@ -198,7 +207,7 @@ export function verifyCsrfForCookieMutations(req: Request, res: Response, next: 
   res.status(403).json({ error: 'CSRF validation failed for state-changing request.' });
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const token = extractTokenFromRequest(req);
   if (!token) {
     res.status(401).json({ error: 'Authentication required.' });
@@ -209,19 +218,23 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     res.status(401).json({ error: 'Session expired or invalid.' });
     return;
   }
-  const db = readDb();
-  const user = db.users.find((u) => u.userId === payload.userId);
-  if (!user) {
-    res.status(401).json({ error: 'User account not found.' });
-    return;
+  try {
+    const db = await readDb();
+    const user = db.users.find((u) => u.userId === payload.userId);
+    if (!user) {
+      res.status(401).json({ error: 'User account not found.' });
+      return;
+    }
+    if (!user.isActive) {
+      res.status(403).json({ error: 'Account is deactivated. Contact your Manager.' });
+      return;
+    }
+    req.user = user;
+    req.sessionJti = payload.jti;
+    next();
+  } catch (err) {
+    next(err);
   }
-  if (!user.isActive) {
-    res.status(403).json({ error: 'Account is deactivated. Contact your Manager.' });
-    return;
-  }
-  req.user = user;
-  req.sessionJti = payload.jti;
-  next();
 }
 
 export function requireManager(req: AuthenticatedRequest, res: Response, next: NextFunction): void {

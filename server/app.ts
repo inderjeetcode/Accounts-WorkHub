@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import cookieParser from 'cookie-parser';
-import express, { type Express } from 'express';
+import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import {
   type AuthenticatedRequest,
   checkLoginRateLimit,
@@ -18,6 +18,7 @@ import {
   verifyPassword,
 } from './auth.ts';
 import { DEFAULT_TIMEZONE, getTodayInTimezone, isValidDateString } from './dateUtils.ts';
+import { DatabaseConfigurationError, DatabaseUnavailableError } from './firebaseAdmin.ts';
 import {
   computeDashboardKPIs,
   computeEmployeePerformance,
@@ -36,7 +37,13 @@ import {
   scheduleNextAfterCompletion,
   spawnOccurrenceForRule,
 } from './recurrence.ts';
-import { mutateDb, readDb } from './store.ts';
+import {
+  checkDatabaseHealth,
+  ensureWorkspaceDefaults,
+  getActiveStoreInfo,
+  mutateDb,
+  readDb,
+} from './store.ts';
 import type {
   RecurringRule,
   TaskFrequency,
@@ -46,6 +53,14 @@ import type {
   UserProfile,
   UserRole,
 } from '../src/types/workhub.ts';
+
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void
+): RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve(fn(req as AuthenticatedRequest, res, next)).catch(next);
+  };
+}
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
@@ -109,19 +124,27 @@ export function createApp(): Express {
   app.use(cookieParser());
   app.use('/api', verifyCsrfForCookieMutations);
 
-  // Healthcheck
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', timezone: DEFAULT_TIMEZONE });
-  });
+  // Healthcheck (verifies Firestore connection and project configuration)
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      const dbHealth = await checkDatabaseHealth();
+      res.json({ status: 'ok', timezone: DEFAULT_TIMEZONE, database: dbHealth });
+    })
+  );
 
   // --- AUTHENTICATION & BOOTSTRAP ---
-  app.get('/api/auth/bootstrap-status', (_req, res) => {
-    const db = readDb();
-    const hasManager = db.users.some((u) => u.role === 'MANAGER');
-    res.json({ needsSetup: !hasManager });
-  });
+  app.get(
+    '/api/auth/bootstrap-status',
+    asyncHandler(async (_req, res) => {
+      await ensureWorkspaceDefaults();
+      const db = await readDb();
+      const hasManager = db.users.some((u) => u.role === 'MANAGER');
+      res.json({ needsSetup: !hasManager });
+    })
+  );
 
-  app.post('/api/auth/setup-manager', async (req, res) => {
+  app.post('/api/auth/setup-manager', asyncHandler(async (req, res) => {
     const { fullName, username, password, workspaceName } = req.body ?? {};
     if (
       typeof fullName !== 'string' ||
@@ -181,9 +204,9 @@ export function createApp(): Express {
     const token = signSessionToken(result.user);
     setSessionCookie(res, token);
     res.status(201).json({ user: result.user, token });
-  });
+  }));
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', asyncHandler(async (req, res) => {
     const { username, password } = req.body ?? {};
     if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
       res.status(400).json({ error: 'Username and password are required.' });
@@ -200,7 +223,7 @@ export function createApp(): Express {
       return;
     }
 
-    const db = readDb();
+    const db = await readDb();
     const user = db.users.find((u) => u.username.toLowerCase() === normUser);
     if (!user) {
       recordFailedLogin(rateKey);
@@ -224,7 +247,7 @@ export function createApp(): Express {
     const token = signSessionToken(user);
     setSessionCookie(res, token);
     res.json({ user, token });
-  });
+  }));
 
   app.post('/api/auth/logout', (req, res) => {
     const token = extractTokenFromRequest(req);
@@ -237,7 +260,7 @@ export function createApp(): Express {
     res.json({ user: req.user });
   });
 
-  app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/auth/change-password', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { currentPassword, newPassword } = req.body ?? {};
     if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 8) {
       res.status(400).json({ error: 'Current password and new password (min 8 chars) are required.' });
@@ -259,11 +282,11 @@ export function createApp(): Express {
       return;
     }
     res.json({ success: true });
-  });
+  }));
 
   // --- WORKSPACE METADATA (DEPARTMENTS, CATEGORIES, SETTINGS) ---
-  app.get('/api/meta', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  app.get('/api/meta', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const isMgr = req.user!.role === 'MANAGER';
     res.json({
       departments: isMgr ? db.departments : db.departments.filter((d) => d.isActive),
@@ -275,9 +298,9 @@ export function createApp(): Express {
             .filter((u) => u.userId === req.user!.userId)
             .map((u) => ({ ...u })),
     });
-  });
+  }));
 
-  app.patch('/api/settings', requireAuth, requireManager, async (req, res) => {
+  app.patch('/api/settings', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { workspaceName, timezone, defaultTheme, autoRolloverEnabled } = req.body ?? {};
     const updated = await mutateDb((db) => {
       if (typeof workspaceName === 'string' && workspaceName.trim()) {
@@ -296,9 +319,9 @@ export function createApp(): Express {
       return db.settings;
     });
     res.json({ settings: updated });
-  });
+  }));
 
-  app.patch('/api/preferences', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.patch('/api/preferences', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { themePreference, notificationsEnabled } = req.body ?? {};
     const updated = await mutateDb((db) => {
       const user = db.users.find((u) => u.userId === req.user!.userId);
@@ -313,9 +336,9 @@ export function createApp(): Express {
       return user;
     });
     res.json({ user: updated });
-  });
+  }));
 
-  app.post('/api/categories', requireAuth, requireManager, async (req, res) => {
+  app.post('/api/categories', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { name, color } = req.body ?? {};
     if (typeof name !== 'string' || name.trim().length < 1) {
       res.status(400).json({ error: 'Category name is required.' });
@@ -333,9 +356,9 @@ export function createApp(): Express {
       return cat;
     });
     res.status(201).json({ category });
-  });
+  }));
 
-  app.patch('/api/categories/:categoryId', requireAuth, requireManager, async (req, res) => {
+  app.patch('/api/categories/:categoryId', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { name, color, isActive } = req.body ?? {};
     const updated = await mutateDb((db) => {
       const cat = db.categories.find((c) => c.categoryId === req.params.categoryId);
@@ -350,9 +373,9 @@ export function createApp(): Express {
       return;
     }
     res.json({ category: updated });
-  });
+  }));
 
-  app.post('/api/departments', requireAuth, requireManager, async (req, res) => {
+  app.post('/api/departments', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { name } = req.body ?? {};
     if (typeof name !== 'string' || name.trim().length < 1) {
       res.status(400).json({ error: 'Department name is required.' });
@@ -369,9 +392,9 @@ export function createApp(): Express {
       return dept;
     });
     res.status(201).json({ department });
-  });
+  }));
 
-  app.patch('/api/departments/:departmentId', requireAuth, requireManager, async (req, res) => {
+  app.patch('/api/departments/:departmentId', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { name, isActive } = req.body ?? {};
     const updated = await mutateDb((db) => {
       const dept = db.departments.find((d) => d.departmentId === req.params.departmentId);
@@ -385,17 +408,17 @@ export function createApp(): Express {
       return;
     }
     res.json({ department: updated });
-  });
+  }));
 
   // --- EMPLOYEE MANAGEMENT (MANAGER ONLY) ---
-  app.get('/api/employees', requireAuth, requireManager, (_req, res) => {
-    const db = readDb();
+  app.get('/api/employees', requireAuth, requireManager, asyncHandler(async (_req, res) => {
+    const db = await readDb();
     const enriched = enrichTasks(db, db.tasks, db.settings.timezone);
     const employees = computeEmployeePerformance(db, enriched, db.settings.timezone);
     res.json({ employees });
-  });
+  }));
 
-  app.post('/api/employees', requireAuth, requireManager, async (req, res) => {
+  app.post('/api/employees', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { fullName, username, password, departmentId, role, isActive } = req.body ?? {};
     if (
       typeof fullName !== 'string' ||
@@ -450,9 +473,9 @@ export function createApp(): Express {
       return;
     }
     res.status(201).json({ employee: result.user });
-  });
+  }));
 
-  app.patch('/api/employees/:userId', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+  app.patch('/api/employees/:userId', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { fullName, username, departmentId, role, isActive } = req.body ?? {};
     const targetId = req.params.userId;
 
@@ -497,9 +520,9 @@ export function createApp(): Express {
       return;
     }
     res.json({ employee: result.user });
-  });
+  }));
 
-  app.post('/api/employees/:userId/reset-password', requireAuth, requireManager, async (req, res) => {
+  app.post('/api/employees/:userId/reset-password', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { newPassword } = req.body ?? {};
     if (typeof newPassword !== 'string' || newPassword.length < 6) {
       res.status(400).json({ error: 'New password must be at least 6 characters.' });
@@ -523,9 +546,9 @@ export function createApp(): Express {
       return;
     }
     res.json({ success: true });
-  });
+  }));
 
-  app.post('/api/employees/:userId/reassign-tasks', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/employees/:userId/reassign-tasks', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const fromUserId = req.params.userId;
     const { toUserId } = req.body ?? {};
     if (typeof toUserId !== 'string' || !toUserId) {
@@ -587,10 +610,10 @@ export function createApp(): Express {
       return;
     }
     res.json({ reassignedCount: result.reassignedCount });
-  });
+  }));
 
-  app.get('/api/employees/:userId/profile', requireAuth, requireManager, (req, res) => {
-    const db = readDb();
+  app.get('/api/employees/:userId/profile', requireAuth, requireManager, asyncHandler(async (req, res) => {
+    const db = await readDb();
     const enriched = enrichTasks(db, db.tasks, db.settings.timezone);
     const stats = computeEmployeePerformance(db, enriched, db.settings.timezone).find(
       (e) => e.userId === req.params.userId
@@ -601,11 +624,11 @@ export function createApp(): Express {
     }
     const tasks = enriched.filter((t) => t.assignedTo === req.params.userId);
     res.json({ employee: stats, tasks });
-  });
+  }));
 
   // --- RECURRING RULES & ROLLOVER ---
-  app.get('/api/recurring-rules', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  app.get('/api/recurring-rules', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const isMgr = req.user!.role === 'MANAGER';
     const userMap = new Map(db.users.map((u) => [u.userId, u.fullName]));
     const catMap = new Map(db.categories.map((c) => [c.categoryId, c.name]));
@@ -626,9 +649,9 @@ export function createApp(): Express {
       });
 
     res.json({ rules });
-  });
+  }));
 
-  app.post('/api/recurring-rules', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/recurring-rules', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const {
       title,
       description,
@@ -709,9 +732,9 @@ export function createApp(): Express {
       return;
     }
     res.status(201).json({ rule: result.rule });
-  });
+  }));
 
-  app.patch('/api/recurring-rules/:ruleId', requireAuth, requireManager, async (req, res) => {
+  app.patch('/api/recurring-rules/:ruleId', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const {
       title,
       description,
@@ -775,9 +798,9 @@ export function createApp(): Express {
       return;
     }
     res.json({ rule: result.rule });
-  });
+  }));
 
-  app.delete('/api/recurring-rules/:ruleId', requireAuth, requireManager, async (req, res) => {
+  app.delete('/api/recurring-rules/:ruleId', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const result = await mutateDb((db) => {
       const idx = db.recurringRules.findIndex((r) => r.ruleId === req.params.ruleId);
       if (idx === -1) return { error: 'Recurring rule not found.', status: 404 as const };
@@ -790,18 +813,18 @@ export function createApp(): Express {
       return;
     }
     res.json({ success: true });
-  });
+  }));
 
-  app.post('/api/recurring-rules/run-rollover', requireAuth, requireManager, async (req, res) => {
+  app.post('/api/recurring-rules/run-rollover', requireAuth, requireManager, asyncHandler(async (req, res) => {
     const { simulateDate } = req.body ?? {};
     const targetDate = isValidDateString(simulateDate) ? simulateDate : undefined;
     const stats = await mutateDb((db) => runRecurrenceRollover(db, targetDate));
     res.json(stats);
-  });
+  }));
 
   // --- TASKS ---
-  app.get('/api/tasks', requireAuth, async (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  app.get('/api/tasks', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const isMgr = req.user!.role === 'MANAGER';
     const rawTasks = isMgr
       ? db.tasks
@@ -832,10 +855,18 @@ export function createApp(): Express {
       tz: db.settings.timezone,
     });
 
-    res.json({ tasks: filtered });
-  });
+    const limitNum = req.query.limit ? Math.min(500, Math.max(1, Number(req.query.limit) || 0)) : 0;
+    const offsetNum = req.query.offset ? Math.max(0, Number(req.query.offset) || 0) : 0;
+    const tasksPage = limitNum > 0 ? filtered.slice(offsetNum, offsetNum + limitNum) : filtered;
 
-  app.post('/api/tasks', requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.json({
+      tasks: tasksPage,
+      total: filtered.length,
+      hasMore: limitNum > 0 ? offsetNum + limitNum < filtered.length : false,
+    });
+  }));
+
+  app.post('/api/tasks', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const {
       title,
       description,
@@ -854,7 +885,8 @@ export function createApp(): Express {
     } = req.body ?? {};
 
     const isMgr = req.user!.role === 'MANAGER';
-    const today = getTodayInTimezone(readDb().settings.timezone);
+    const currentDb = await readDb();
+    const today = getTodayInTimezone(currentDb.settings.timezone);
     const effectiveStart = isValidDateString(startDate) ? startDate : today;
     const effectiveDue = isValidDateString(dueDate) ? dueDate : effectiveStart;
 
@@ -969,12 +1001,12 @@ export function createApp(): Express {
       return;
     }
 
-    const db = readDb();
+    const db = await readDb();
     const view = result.task ? enrichTasks(db, [result.task], db.settings.timezone)[0] : null;
     res.status(201).json({ task: view, rule: 'rule' in result ? result.rule : undefined });
-  });
+  }));
 
-  app.patch('/api/tasks/:taskId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.patch('/api/tasks/:taskId', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const taskId = req.params.taskId;
     const isMgr = req.user!.role === 'MANAGER';
     const body = req.body ?? {};
@@ -1240,16 +1272,16 @@ export function createApp(): Express {
       return;
     }
 
-    const db = readDb();
+    const db = await readDb();
     const enriched = enrichTasks(db, [result.task], db.settings.timezone)[0];
     const nextView = result.nextSpawnedTask
       ? enrichTasks(db, [result.nextSpawnedTask], db.settings.timezone)[0]
       : null;
 
     res.json({ task: enriched, nextRecurringTask: nextView });
-  });
+  }));
 
-  app.post('/api/tasks/bulk-action', requireAuth, requireManager, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/tasks/bulk-action', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { taskIds, action, assignedTo, priority, status } = req.body ?? {};
     if (!Array.isArray(taskIds) || taskIds.length === 0) {
       res.status(400).json({ error: 'Select at least one task.' });
@@ -1294,9 +1326,9 @@ export function createApp(): Express {
     });
 
     res.json({ updatedCount: count });
-  });
+  }));
 
-  app.delete('/api/tasks/:taskId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.delete('/api/tasks/:taskId', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const taskId = req.params.taskId;
     const isMgr = req.user!.role === 'MANAGER';
 
@@ -1337,10 +1369,10 @@ export function createApp(): Express {
       return;
     }
     res.json({ success: true });
-  });
+  }));
 
-  app.get('/api/tasks/:taskId/details', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  app.get('/api/tasks/:taskId/details', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const task = db.tasks.find((t) => t.taskId === req.params.taskId);
     if (!task) {
       res.status(404).json({ error: 'Task not found.' });
@@ -1363,9 +1395,9 @@ export function createApp(): Express {
       : null;
 
     res.json({ task: enriched, comments, activity, rule });
-  });
+  }));
 
-  app.post('/api/tasks/:taskId/comments', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/tasks/:taskId/comments', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { message } = req.body ?? {};
     if (typeof message !== 'string' || message.trim().length < 1) {
       res.status(400).json({ error: 'Comment message is required.' });
@@ -1433,19 +1465,19 @@ export function createApp(): Express {
       return;
     }
     res.status(201).json({ comment: result.comment });
-  });
+  }));
 
   // --- NOTIFICATIONS ---
-  app.get('/api/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  app.get('/api/notifications', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const list = db.notifications
       .filter((n) => n.userId === req.user!.userId)
       .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
     const unreadCount = list.filter((n) => !n.isRead).length;
     res.json({ notifications: list, unreadCount });
-  });
+  }));
 
-  app.post('/api/notifications/:notificationId/read', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/notifications/:notificationId/read', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     await mutateDb((db) => {
       const notif = db.notifications.find(
         (n) => n.notificationId === req.params.notificationId && n.userId === req.user!.userId
@@ -1453,20 +1485,20 @@ export function createApp(): Express {
       if (notif) notif.isRead = true;
     });
     res.json({ success: true });
-  });
+  }));
 
-  app.post('/api/notifications/read-all', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/notifications/read-all', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
     await mutateDb((db) => {
       for (const n of db.notifications) {
         if (n.userId === req.user!.userId) n.isRead = true;
       }
     });
     res.json({ success: true });
-  });
+  }));
 
-  // --- DASHBOARD, MIS & REPORTS ---
-  app.get('/api/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  // --- DASHBOARD, MIS, REPORTS & WORKSPACE BACKUP ---
+  app.get('/api/dashboard', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const isMgr = req.user!.role === 'MANAGER';
     const tz = db.settings.timezone || DEFAULT_TIMEZONE;
 
@@ -1505,10 +1537,10 @@ export function createApp(): Express {
       recentActivity,
       todayDate: getTodayInTimezone(tz),
     });
-  });
+  }));
 
-  app.get('/api/mis', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  app.get('/api/mis', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const isMgr = req.user!.role === 'MANAGER';
     const tz = db.settings.timezone || DEFAULT_TIMEZONE;
 
@@ -1555,10 +1587,10 @@ export function createApp(): Express {
       recurringTasks,
       totalFilteredTasks: filtered.length,
     });
-  });
+  }));
 
-  app.get('/api/reports/export', requireAuth, requireManager, (req, res) => {
-    const db = readDb();
+  app.get('/api/reports/export', requireAuth, requireManager, asyncHandler(async (req, res) => {
+    const db = await readDb();
     const tz = db.settings.timezone || DEFAULT_TIMEZONE;
     const reportType = typeof req.query.reportType === 'string' ? req.query.reportType : 'daily';
     const format = req.query.format === 'csv' ? 'csv' : 'xlsx';
@@ -1604,25 +1636,80 @@ export function createApp(): Express {
     res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(buffer);
-  });
+  }));
 
-  app.get('/api/activity-logs', requireAuth, (req: AuthenticatedRequest, res) => {
-    const db = readDb();
+  // Manager-only full workspace JSON backup export (excludes userSecrets password hashes)
+  app.get('/api/backup/export', requireAuth, requireManager, asyncHandler(async (_req, res) => {
+    const db = await readDb();
+    const storeInfo = getActiveStoreInfo();
+    const today = getTodayInTimezone(db.settings.timezone || DEFAULT_TIMEZONE);
+    const backup = {
+      exportedAt: new Date().toISOString(),
+      projectId: storeInfo.projectId,
+      databaseId: storeInfo.databaseId,
+      workspaceId: storeInfo.workspaceId,
+      counts: {
+        users: db.users.length,
+        departments: db.departments.length,
+        categories: db.categories.length,
+        recurringRules: db.recurringRules.length,
+        tasks: db.tasks.length,
+        taskInstances: db.taskInstances.length,
+        taskComments: db.taskComments.length,
+        activityLogs: db.activityLogs.length,
+        notifications: db.notifications.length,
+      },
+      data: {
+        settings: db.settings,
+        departments: db.departments,
+        categories: db.categories,
+        users: db.users,
+        recurringRules: db.recurringRules,
+        tasks: db.tasks,
+        taskInstances: db.taskInstances,
+        taskComments: db.taskComments,
+        activityLogs: db.activityLogs,
+        notifications: db.notifications,
+      },
+    };
+    const json = JSON.stringify(backup, null, 2);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="workhub-backup-${today}.json"`);
+    res.send(json);
+  }));
+
+  app.get('/api/activity-logs', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const db = await readDb();
     const isMgr = req.user!.role === 'MANAGER';
     const permittedTaskIds = new Set(
       db.tasks
         .filter((t) => isMgr || t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId)
         .map((t) => t.taskId)
     );
-    const logs = db.activityLogs
+    const allLogs = db.activityLogs
       .filter((l) => isMgr || permittedTaskIds.has(l.taskId))
-      .sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1))
-      .slice(0, 100);
-    res.json({ logs });
-  });
+      .sort((a, b) => (a.timestamp > b.timestamp ? -1 : 1));
+    const limitNum = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
+    const offsetNum = Math.max(0, Number(req.query.offset) || 0);
+    const logs = allLogs.slice(offsetNum, offsetNum + limitNum);
+    res.json({ logs, total: allLogs.length, hasMore: offsetNum + limitNum < allLogs.length });
+  }));
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
+      console.error('[WorkHub API] Database error:', err.message);
+      res.status(503).json({
+        error: err.message,
+        code: err.name,
+      });
+      return;
+    }
+    console.error('[WorkHub API] Unexpected error:', err);
+    res.status(500).json({ error: 'Internal server error.' });
   });
 
   return app;

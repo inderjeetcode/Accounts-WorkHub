@@ -81,12 +81,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [recentTasks, setRecentTasks] = useState<TaskView[]>([]);
   const [recentActivity, setRecentActivity] = useState<ActivityLog[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [dayTasks, setDayTasks] = useState<TaskView[]>([]);
   const [dayLoading, setDayLoading] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const data = await api.getDashboard({
         dateRange: dateRange || undefined,
@@ -100,6 +102,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       setHeatmap(data.heatmap);
       setRecentTasks(data.recentTasks);
       setRecentActivity(data.recentActivity);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load dashboard metrics.');
     } finally {
       setLoading(false);
     }
@@ -222,6 +226,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </button>
         </div>
       </div>
+
+      {error && (
+        <div className="px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => loadDashboard()}
+            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* 4 Primary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -476,7 +493,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </div>
 
-          {recentTasks.length === 0 ? (
+          {error ? (
+            <div className="p-10 text-center text-xs text-red-600 dark:text-red-400">
+              Unable to load tasks right now: {error}
+            </div>
+          ) : recentTasks.length === 0 ? (
             <div className="p-10 text-center">
               <p className="text-sm font-medium text-[#25243A] dark:text-[#F4F3FF] mb-1">
                 No tasks recorded yet

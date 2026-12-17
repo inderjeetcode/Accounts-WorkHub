@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { api, setAuthToken } from '../lib/api';
+import { ApiError, api, setAuthToken, setUnauthorizedHandler } from '../lib/api';
 import type {
   AppNotification,
   Category,
@@ -13,6 +13,8 @@ interface AuthContextValue {
   user: UserProfile | null;
   loading: boolean;
   needsSetup: boolean;
+  dbError: string | null;
+  sessionMessage: string | null;
   departments: Department[];
   categories: Category[];
   users: UserProfile[];
@@ -30,6 +32,7 @@ interface AuthContextValue {
     workspaceName?: string;
   }) => Promise<void>;
   logout: () => Promise<void>;
+  retryBootstrap: () => Promise<void>;
   refreshMeta: () => Promise<void>;
   refreshNotifications: () => Promise<void>;
   markNotificationRead: (id: string) => Promise<void>;
@@ -42,6 +45,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [sessionMessage, setSessionMessage] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -78,29 +83,55 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
-    let active = true;
-    async function init() {
-      try {
-        const boot = await api.getBootstrapStatus();
-        if (!active) return;
-        setNeedsSetup(boot.needsSetup);
-        if (!boot.needsSetup) {
-          const me = await api.me().catch(() => null);
-          if (me?.user && active) {
-            setUser(me.user);
-            applyTheme(me.user.themePreference || 'light');
-            await Promise.all([refreshMeta(), refreshNotifications()]);
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setUser(null);
+      setNotifications([]);
+      setUnreadCount(0);
+      setSessionMessage('Your session expired. Please sign in again.');
+      applyTheme('light');
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+    };
+  }, [applyTheme]);
+
+  const loadBootstrap = useCallback(async () => {
+    setLoading(true);
+    try {
+      const boot = await api.getBootstrapStatus();
+      setDbError(null);
+      setNeedsSetup(boot.needsSetup);
+      if (!boot.needsSetup) {
+        let me: { user: UserProfile } | null = null;
+        try {
+          me = await api.me();
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            me = null;
+          } else {
+            throw err;
           }
         }
-      } finally {
-        if (active) setLoading(false);
+        if (me?.user) {
+          setUser(me.user);
+          applyTheme(me.user.themePreference || 'light');
+          await Promise.all([refreshMeta(), refreshNotifications()]);
+        }
       }
+    } catch (err) {
+      setDbError(
+        err instanceof Error ? err.message : 'Unable to connect to the database service.'
+      );
+      setNeedsSetup(false);
+    } finally {
+      setLoading(false);
     }
-    init();
-    return () => {
-      active = false;
-    };
   }, [applyTheme, refreshMeta, refreshNotifications]);
+
+  useEffect(() => {
+    loadBootstrap();
+  }, [loadBootstrap]);
 
   useEffect(() => {
     if (!user) return;
@@ -115,6 +146,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthToken(res.token);
     setUser(res.user);
     setNeedsSetup(false);
+    setDbError(null);
+    setSessionMessage(null);
     applyTheme(res.user.themePreference || 'light');
     await Promise.all([refreshMeta(), refreshNotifications()]);
   };
@@ -129,6 +162,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthToken(res.token);
     setUser(res.user);
     setNeedsSetup(false);
+    setDbError(null);
+    setSessionMessage(null);
     applyTheme('light');
     await Promise.all([refreshMeta(), refreshNotifications()]);
   };
@@ -137,6 +172,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await api.logout().catch(() => {});
     setAuthToken(null);
     setUser(null);
+    setSessionMessage(null);
     setNotifications([]);
     setUnreadCount(0);
     applyTheme('light');
@@ -169,6 +205,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         loading,
         needsSetup,
+        dbError,
+        sessionMessage,
         departments,
         categories,
         users,
@@ -181,6 +219,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         login,
         setupManager,
         logout,
+        retryBootstrap: loadBootstrap,
         refreshMeta,
         refreshNotifications,
         markNotificationRead,

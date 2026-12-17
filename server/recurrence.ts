@@ -165,8 +165,14 @@ export function spawnOccurrenceForRule(
   );
   if (existingOpen) return null;
 
-  const taskId = makeId('tsk');
-  const instanceId = makeId('inst');
+  const dateKey = scheduledDate.replace(/-/g, '');
+  const taskId = `tsk_${rule.ruleId}_${dateKey}`;
+  const instanceId = `inst_${rule.ruleId}_${dateKey}`;
+
+  // Extra guard on exact deterministic IDs
+  if (db.tasks.some((t) => t.taskId === taskId) || db.taskInstances.some((i) => i.instanceId === instanceId)) {
+    return null;
+  }
 
   const task: TaskItem = {
     taskId,

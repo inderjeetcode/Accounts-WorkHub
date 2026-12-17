@@ -10,12 +10,19 @@ import { mutateDb } from './server/store.ts';
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
-  await ensureBootstrapManagerFromEnv();
-  await mutateDb((db) => {
-    if (db.settings.autoRolloverEnabled) {
-      runRecurrenceRollover(db);
-    }
-  });
+  try {
+    await ensureBootstrapManagerFromEnv();
+    await mutateDb((db) => {
+      if (db.settings.autoRolloverEnabled) {
+        runRecurrenceRollover(db);
+      }
+    });
+  } catch (err) {
+    console.warn(
+      '[WorkHub Server] Startup database initialization deferred:',
+      err instanceof Error ? err.message : err
+    );
+  }
 
   // Periodic server-side rollover scheduler (idempotent, runs every 60s)
   const rolloverTimer = setInterval(() => {
@@ -24,6 +31,9 @@ async function startServer() {
         runRecurrenceRollover(db);
       }
     }).catch((err) => {
+      if (err instanceof Error && err.name === 'DatabaseConfigurationError') {
+        return;
+      }
       console.error('Rollover scheduler error:', err);
     });
   }, 60_000);

@@ -19,6 +19,18 @@ import type {
 } from '../types/workhub';
 
 let authToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export function setAuthToken(token: string | null) {
   authToken = token;
@@ -28,6 +40,10 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 const API_BASE_URL = RAW_API_BASE.replace(/\/api$/i, '');
 
@@ -35,6 +51,15 @@ function buildApiUrl(path: string): string {
   const normalizedPath = (path.startsWith('/') ? path : `/${path}`).replace(/^\/api\/api(\/|$)/, '/api$1');
   return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
 }
+
+const AUTH_EXEMPT_401_PATHS = new Set([
+  '/api/auth/login',
+  '/api/auth/setup-manager',
+  '/api/auth/bootstrap-status',
+  '/api/auth/me',
+  '/api/auth/logout',
+  '/api/auth/change-password',
+]);
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
@@ -46,7 +71,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(buildApiUrl(path), {
+  const normalizedPath = (path.startsWith('/') ? path : `/${path}`).replace(/^\/api\/api(\/|$)/, '/api$1');
+  const res = await fetch(buildApiUrl(normalizedPath), {
     ...options,
     headers,
     credentials: 'include',
@@ -55,11 +81,16 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let code: string | undefined;
     if (contentType.includes('application/json')) {
-      const errData = (await res.json().catch(() => null)) as { error?: string } | null;
+      const errData = (await res.json().catch(() => null)) as { error?: string; code?: string } | null;
       if (errData?.error) message = errData.error;
+      if (errData?.code) code = errData.code;
     }
-    throw new Error(message);
+    if (res.status === 401 && !AUTH_EXEMPT_401_PATHS.has(normalizedPath)) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(message, res.status, code);
   }
 
   return res.json() as Promise<T>;
@@ -367,12 +398,43 @@ export const api = {
       credentials: 'include',
     });
     if (!res.ok) {
-      throw new Error('Failed to export report.');
+      if (res.status === 401) unauthorizedHandler?.();
+      throw new ApiError('Failed to export report.', res.status);
     }
     const blob = await res.blob();
     const disp = res.headers.get('content-disposition') || '';
     const match = disp.match(/filename="([^"]+)"/);
     const filename = match?.[1] || `workhub-report.${params.format || 'xlsx'}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  downloadBackupJson: async () => {
+    const headers = new Headers();
+    if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+    const res = await fetch(buildApiUrl('/api/backup/export'), {
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      if (res.status === 401) unauthorizedHandler?.();
+      let msg = 'Failed to export workspace backup.';
+      if ((res.headers.get('content-type') || '').includes('application/json')) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        if (err?.error) msg = err.error;
+      }
+      throw new ApiError(msg, res.status);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('content-disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || 'workhub-backup.json';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
