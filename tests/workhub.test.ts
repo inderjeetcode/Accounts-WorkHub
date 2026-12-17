@@ -544,26 +544,31 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
     assert.equal(bTasks.status, 200);
     assert.ok(bTasks.json.tasks.length >= 1);
 
-    // 2. Simulate an expired JWT session token (exp in the past, validly HMAC-signed)
-    const nowSec = Math.floor(Date.now() / 1000);
-    const expiredPayload = Buffer.from(
-      JSON.stringify({
-        jti: crypto.randomUUID(),
-        userId: empAId,
-        role: 'TEAM_MEMBER',
-        iat: nowSec - 7200,
-        exp: nowSec - 60,
-      }),
-      'utf-8'
-    ).toString('base64url');
-    const expiredSig = crypto
-      .createHmac('sha256', process.env.SESSION_SECRET!)
-      .update(expiredPayload)
-      .digest('base64url');
-    const expiredToken = `${expiredPayload}.${expiredSig}`;
+    // 2. Simulate an expired persisted Firestore session (expiresAtMs in the past)
+    const tempLoginA = await apiCall('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'emp.alpha', password: 'AlphaPass123' },
+    });
+    assert.equal(tempLoginA.status, 200);
+    const tempTokenA: string = tempLoginA.json.token;
+    const tempSessionId = tempTokenA.split('.')[0];
+    const storedSes = await sharedDriver.getDocument('sessions', tempSessionId);
+    assert.ok(storedSes);
+    await sharedDriver.setDocument!('sessions', tempSessionId, {
+      ...storedSes,
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAtMs: Date.now() - 60_000,
+    });
 
-    const expiredCall = await apiCall('/api/tasks', { token: expiredToken });
+    const expiredCall = await apiCall('/api/tasks', { token: tempTokenA });
     assert.equal(expiredCall.status, 401);
+    // Wait a tick for async expired-session cleanup and verify session was cleaned up
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(await sharedDriver.getDocument('sessions', tempSessionId), null);
+
+    // Invalid/tampered token rejected with 401
+    const invalidCall = await apiCall('/api/tasks', { token: `${tempTokenA}tampered` });
+    assert.equal(invalidCall.status, 401);
 
     // bootstrap-status remains needsSetup=false (never resets workspace!)
     const bootAfterExpiry = await apiCall('/api/auth/bootstrap-status');
@@ -601,7 +606,7 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
     );
   });
 
-  it('Test H & I: Backend restart, multi-browser synchronization, and cold-start function invocations preserve all data', async () => {
+  it('Test H, I & L: Backend restart, cross-instance Netlify cookie auth without ephemeral secret, logout, and DB outage isolation', async () => {
     // 1. Restart Express HTTP server completely (simulates backend process restart)
     await stopHttpServer();
     await startHttpServer();
@@ -639,8 +644,11 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
       true
     );
 
-    // 3. Netlify Functions serverless handler cold-start / routing verification (Test J)
+    // 3. Netlify Functions serverless handler cookie lifecycle & cross-invocation verification
     const { handler } = await import('../netlify/functions/api.ts');
+    const prevNetlifyEnv = process.env.NETLIFY;
+    process.env.NETLIFY = 'true';
+
     const invokeNetlify = async (
       reqPath: string,
       method: string,
@@ -652,6 +660,8 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
         path: reqPath,
         headers: {
           host: 'accountsworkhub.netlify.app',
+          'x-forwarded-host': 'accountsworkhub.netlify.app',
+          'x-forwarded-proto': 'https',
           'x-requested-with': 'WorkHub',
           ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
           ...headers,
@@ -662,32 +672,133 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
       };
       const res = (await handler(event, { callbackWaitsForEmptyEventLoop: false })) as {
         statusCode: number;
+        headers?: Record<string, string>;
+        multiValueHeaders?: Record<string, string[]>;
         body: string;
       };
+      const setCookieRaw =
+        res.multiValueHeaders?.['set-cookie']?.[0] ?? res.headers?.['set-cookie'] ?? '';
       return {
         status: res.statusCode,
+        setCookie: setCookieRaw,
         json: res.body ? JSON.parse(res.body) : null,
       };
     };
 
-    const healthRes = await invokeNetlify('/.netlify/functions/api/health', 'GET');
-    assert.equal(healthRes.status, 200);
-    assert.equal(healthRes.json.status, 'ok');
+    try {
+      const healthRes = await invokeNetlify('/.netlify/functions/api/health', 'GET');
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.json.status, 'ok');
 
-    const netlifyLogin = await invokeNetlify('/api/auth/login', 'POST', {
-      username: 'mgr.accounts',
-      password: 'StrongPassword123!',
-    });
-    assert.equal(netlifyLogin.status, 200);
-    assert.equal(netlifyLogin.json.user.role, 'MANAGER');
+      // Login sets same-origin Netlify cookie (HttpOnly, Secure, SameSite=Lax, Path=/, NO Domain=)
+      const netlifyLogin = await invokeNetlify('/api/auth/login', 'POST', {
+        username: 'mgr.accounts',
+        password: 'StrongPassword123!',
+      });
+      assert.equal(netlifyLogin.status, 200);
+      assert.equal(netlifyLogin.json.user.role, 'MANAGER');
+      assert.ok(netlifyLogin.setCookie.includes('workhub_session='));
+      assert.ok(netlifyLogin.setCookie.includes('Path=/'));
+      assert.ok(netlifyLogin.setCookie.includes('HttpOnly'));
+      assert.ok(netlifyLogin.setCookie.includes('Secure'));
+      assert.ok(netlifyLogin.setCookie.includes('SameSite=Lax'));
+      assert.equal(netlifyLogin.setCookie.includes('SameSite=None'), false);
+      assert.equal(netlifyLogin.setCookie.includes('Domain='), false);
 
-    const netlifyTasks = await invokeNetlify('/.netlify/functions/api/tasks', 'GET', undefined, {
-      authorization: `Bearer ${netlifyLogin.json.token}`,
-    });
-    assert.equal(netlifyTasks.status, 200);
-    assert.ok(
-      netlifyTasks.json.tasks.some((t: any) => t.title === 'Multi-Browser GST Sync Check')
-    );
+      const cookiePair = netlifyLogin.setCookie.split(';')[0];
+
+      // Subsequent cookie-only requests (page refresh / opening another page / CSRF-protected mutation)
+      const meByCookie = await invokeNetlify('/.netlify/functions/api/auth/me', 'GET', undefined, {
+        cookie: cookiePair,
+      });
+      assert.equal(meByCookie.status, 200);
+      assert.equal(meByCookie.json.user.username, 'mgr.accounts');
+
+      const [metaByCookie, dashByCookie, tasksByCookie] = await Promise.all([
+        invokeNetlify('/.netlify/functions/api/meta', 'GET', undefined, { cookie: cookiePair }),
+        invokeNetlify('/.netlify/functions/api/dashboard', 'GET', undefined, { cookie: cookiePair }),
+        invokeNetlify('/.netlify/functions/api/tasks', 'GET', undefined, { cookie: cookiePair }),
+      ]);
+      assert.equal(metaByCookie.status, 200);
+      assert.equal(dashByCookie.status, 200);
+      assert.equal(tasksByCookie.status, 200);
+      assert.ok(
+        tasksByCookie.json.tasks.some((t: any) => t.title === 'Multi-Browser GST Sync Check')
+      );
+
+      // Logout clears cookie and deletes Firestore session so cookie cannot be reused
+      const netlifyLogout = await invokeNetlify(
+        '/.netlify/functions/api/auth/logout',
+        'POST',
+        undefined,
+        { cookie: cookiePair }
+      );
+      assert.equal(netlifyLogout.status, 200);
+      assert.ok(netlifyLogout.setCookie.includes('Max-Age=0'));
+
+      const reusedCookie = await invokeNetlify('/.netlify/functions/api/auth/me', 'GET', undefined, {
+        cookie: cookiePair,
+      });
+      assert.equal(reusedCookie.status, 401);
+    } finally {
+      if (prevNetlifyEnv === undefined) delete process.env.NETLIFY;
+      else process.env.NETLIFY = prevNetlifyEnv;
+    }
+
+    // 4. Cross-container persistence even when SESSION_SECRET is unset (uses Firestore session store)
+    const savedSessionSecret = process.env.SESSION_SECRET;
+    delete process.env.SESSION_SECRET;
+    try {
+      await stopHttpServer();
+      await startHttpServer();
+
+      const noSecretLogin = await apiCall('/api/auth/login', {
+        method: 'POST',
+        body: { username: 'emp.alpha', password: 'AlphaPass123' },
+      });
+      assert.equal(noSecretLogin.status, 200);
+      const noSecretToken: string = noSecretLogin.json.token;
+
+      // Simulate cold start on a completely new server container (also without SESSION_SECRET)
+      await stopHttpServer();
+      await startHttpServer();
+
+      const crossInstanceMe = await apiCall('/api/auth/me', { token: noSecretToken });
+      assert.equal(crossInstanceMe.status, 200);
+      assert.equal(crossInstanceMe.json.user.username, 'emp.alpha');
+
+      // Simulate transient Firestore outage during authenticated request -> must return 503, NEVER 401
+      const activeSessionId = noSecretToken.split('.')[0];
+      setStoreDriverForTests({
+        mode: 'test-memory',
+        projectId: 'inmemory-test-project',
+        databaseId: 'inmemory-default',
+        async listCollection() {
+          throw new DatabaseUnavailableError('Transient Firestore outage');
+        },
+        async getDocument() {
+          throw new DatabaseUnavailableError('Transient Firestore outage');
+        },
+        async runTransactionalStateMutation() {
+          throw new DatabaseUnavailableError('Transient Firestore outage');
+        },
+        async ping() {
+          throw new DatabaseUnavailableError('Transient Firestore outage');
+        },
+      });
+      const outageMe = await apiCall('/api/auth/me', { token: noSecretToken });
+      assert.equal(outageMe.status, 503);
+
+      // Restore store driver and confirm session still works immediately after outage clears
+      setStoreDriverForTests(sharedDriver);
+      assert.ok(await sharedDriver.getDocument('sessions', activeSessionId));
+      const recoveredMe = await apiCall('/api/auth/me', { token: noSecretToken });
+      assert.equal(recoveredMe.status, 200);
+    } finally {
+      setStoreDriverForTests(sharedDriver);
+      if (savedSessionSecret === undefined) delete process.env.SESSION_SECRET;
+      else process.env.SESSION_SECRET = savedSessionSecret;
+    }
   });
 
   it('Test K & Security: Manager-only JSON backup export excludes userSecrets, workspace isolation holds, and DB failure returns 503', async () => {

@@ -85,10 +85,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setAuthToken(null);
-      setUser(null);
+      setUser((prev) => {
+        if (prev) {
+          setSessionMessage('Your session expired. Please sign in again.');
+        }
+        return null;
+      });
       setNotifications([]);
       setUnreadCount(0);
-      setSessionMessage('Your session expired. Please sign in again.');
       applyTheme('light');
     });
     return () => {
@@ -144,12 +148,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = async (username: string, password: string) => {
     const res = await api.login(username, password);
     setAuthToken(res.token);
-    setUser(res.user);
     setNeedsSetup(false);
     setDbError(null);
     setSessionMessage(null);
-    applyTheme(res.user.themePreference || 'light');
     await Promise.all([refreshMeta(), refreshNotifications()]);
+    setUser(res.user);
+    applyTheme(res.user.themePreference || 'light');
   };
 
   const setupManager = async (payload: {
@@ -160,12 +164,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }) => {
     const res = await api.setupManager(payload);
     setAuthToken(res.token);
-    setUser(res.user);
     setNeedsSetup(false);
     setDbError(null);
     setSessionMessage(null);
-    applyTheme('light');
     await Promise.all([refreshMeta(), refreshNotifications()]);
+    setUser(res.user);
+    applyTheme('light');
   };
 
   const logout = async () => {

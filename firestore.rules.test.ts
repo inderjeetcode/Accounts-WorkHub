@@ -15,8 +15,9 @@ describe('Firestore Security Rules Static & Structural Audit', () => {
     assert.ok(rules.includes('allow read, write: if false;'));
   });
 
-  it('isolates userSecrets completely from client reads and writes', () => {
+  it('isolates userSecrets and sessions completely from client reads and writes', () => {
     assert.ok(/match \/userSecrets\/\{userId\}[\s\S]*allow read, write: if false;/.test(rules));
+    assert.ok(/match \/sessions\/\{sessionId\}[\s\S]*allow read, write: if false;/.test(rules));
   });
 
   it('enforces isValidId and Entity validation blueprints on all collections', () => {

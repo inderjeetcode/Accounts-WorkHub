@@ -6,6 +6,7 @@ import {
   checkLoginRateLimit,
   clearLoginRateLimit,
   clearSessionCookie,
+  createSession,
   extractTokenFromRequest,
   hashPassword,
   recordFailedLogin,
@@ -13,7 +14,6 @@ import {
   requireManager,
   revokeSessionToken,
   setSessionCookie,
-  signSessionToken,
   verifyCsrfForCookieMutations,
   verifyPassword,
 } from './auth.ts';
@@ -205,8 +205,8 @@ export function createApp(): Express {
       return;
     }
 
-    const token = signSessionToken(result.user);
-    setSessionCookie(res, token);
+    const token = await createSession(result.user);
+    setSessionCookie(req, res, token);
     res.status(201).json({ user: result.user, token });
   }));
 
@@ -248,17 +248,17 @@ export function createApp(): Express {
     }
 
     clearLoginRateLimit(rateKey);
-    const token = signSessionToken(user);
-    setSessionCookie(res, token);
+    const token = await createSession(user);
+    setSessionCookie(req, res, token);
     res.json({ user, token });
   }));
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', asyncHandler(async (req, res) => {
     const token = extractTokenFromRequest(req);
-    if (token) revokeSessionToken(token);
-    clearSessionCookie(res);
+    if (token) await revokeSessionToken(token);
+    clearSessionCookie(req, res);
     res.json({ success: true });
-  });
+  }));
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json({ user: req.user });

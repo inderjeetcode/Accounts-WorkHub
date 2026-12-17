@@ -8,9 +8,21 @@ import type {
   TaskInstance,
   TaskItem,
   UserProfile,
+  UserRole,
   UserSecret,
   WorkspaceSettings,
 } from '../src/types/workhub.ts';
+
+export interface SessionRecord {
+  sessionId: string;
+  workspaceId: string;
+  userId: string;
+  role: UserRole;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  expiresAtMs: number;
+}
 import { DEFAULT_TIMEZONE } from './dateUtils.ts';
 import {
   DEFAULT_WORKSPACE_ID,
@@ -187,7 +199,9 @@ export interface FirestoreStoreDriver {
   readonly projectId: string;
   readonly databaseId: string;
   listCollection(collection: CollectionName, workspaceId: string, pageSize?: number): Promise<StoredDoc[]>;
-  getDocument(collection: CollectionName, id: string): Promise<Record<string, unknown> | null>;
+  getDocument(collection: CollectionName | 'sessions', id: string): Promise<Record<string, unknown> | null>;
+  setDocument?(collection: CollectionName | 'sessions', id: string, data: Record<string, unknown>): Promise<void>;
+  deleteDocument?(collection: CollectionName | 'sessions', id: string): Promise<void>;
   runTransactionalStateMutation<T>(
     workspaceId: string,
     fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>
@@ -374,10 +388,22 @@ function createFirebaseAdminDriver(): FirestoreStoreDriver {
       }
       return results;
     },
-    async getDocument(collection: CollectionName, id: string): Promise<Record<string, unknown> | null> {
+    async getDocument(collection: CollectionName | 'sessions', id: string): Promise<Record<string, unknown> | null> {
       const db = getAdminFirestore();
       const snap = await db.collection(collection).doc(id).get();
       return snap.exists ? (snap.data() ?? null) : null;
+    },
+    async setDocument(
+      collection: CollectionName | 'sessions',
+      id: string,
+      data: Record<string, unknown>
+    ): Promise<void> {
+      const db = getAdminFirestore();
+      await db.collection(collection).doc(id).set(stripUndefined(data));
+    },
+    async deleteDocument(collection: CollectionName | 'sessions', id: string): Promise<void> {
+      const db = getAdminFirestore();
+      await db.collection(collection).doc(id).delete();
     },
     async runTransactionalStateMutation<T>(
       workspaceId: string,
@@ -444,6 +470,7 @@ function createFirebaseAdminDriver(): FirestoreStoreDriver {
  */
 export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
   _dumpCollections(): Record<CollectionName, Map<string, Record<string, unknown>>>;
+  _dumpSessions(): Map<string, Record<string, unknown>>;
 } {
   const store: Record<CollectionName, Map<string, Record<string, unknown>>> = {
     users: new Map(),
@@ -458,6 +485,10 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
     notifications: new Map(),
     settings: new Map(),
   };
+  const sessions = new Map<string, Record<string, unknown>>();
+
+  const getMapFor = (collection: CollectionName | 'sessions') =>
+    collection === 'sessions' ? sessions : store[collection];
 
   let txLock: Promise<void> = Promise.resolve();
 
@@ -467,6 +498,9 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
     databaseId: 'inmemory-default',
     _dumpCollections() {
       return store;
+    },
+    _dumpSessions() {
+      return sessions;
     },
     async listCollection(collection: CollectionName, workspaceId: string, pageSize = 500): Promise<StoredDoc[]> {
       const all: StoredDoc[] = [];
@@ -482,9 +516,19 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
       }
       return paged;
     },
-    async getDocument(collection: CollectionName, id: string): Promise<Record<string, unknown> | null> {
-      const val = store[collection].get(id);
+    async getDocument(collection: CollectionName | 'sessions', id: string): Promise<Record<string, unknown> | null> {
+      const val = getMapFor(collection).get(id);
       return val ? (JSON.parse(JSON.stringify(val)) as Record<string, unknown>) : null;
+    },
+    async setDocument(
+      collection: CollectionName | 'sessions',
+      id: string,
+      data: Record<string, unknown>
+    ): Promise<void> {
+      getMapFor(collection).set(id, JSON.parse(JSON.stringify(data)) as Record<string, unknown>);
+    },
+    async deleteDocument(collection: CollectionName | 'sessions', id: string): Promise<void> {
+      getMapFor(collection).delete(id);
     },
     async runTransactionalStateMutation<T>(
       workspaceId: string,
@@ -623,4 +667,48 @@ export async function checkDatabaseHealth(workspaceId = activeWorkspaceId): Prom
     databaseId: activeDriver.databaseId,
     workspaceId,
   };
+}
+
+export async function createSessionRecord(
+  session: Omit<SessionRecord, 'workspaceId'>,
+  workspaceId = activeWorkspaceId
+): Promise<SessionRecord> {
+  const full: SessionRecord = { ...session, workspaceId };
+  await withRetry('createSession', async () => {
+    if (!activeDriver.setDocument) {
+      throw new DatabaseUnavailableError('Session storage driver does not support writes.');
+    }
+    await activeDriver.setDocument('sessions', full.sessionId, full as unknown as Record<string, unknown>);
+  });
+  return full;
+}
+
+export async function getSessionRecord(
+  sessionId: string,
+  workspaceId = activeWorkspaceId
+): Promise<SessionRecord | null> {
+  return withRetry('getSession', async () => {
+    const raw = await activeDriver.getDocument('sessions', sessionId);
+    if (!raw || raw.workspaceId !== workspaceId) return null;
+    return raw as unknown as SessionRecord;
+  });
+}
+
+export async function deleteSessionRecord(sessionId: string): Promise<void> {
+  await withRetry('deleteSession', async () => {
+    if (activeDriver.deleteDocument) {
+      await activeDriver.deleteDocument('sessions', sessionId);
+    }
+  });
+}
+
+export async function getUserRecordById(
+  userId: string,
+  workspaceId = activeWorkspaceId
+): Promise<UserProfile | null> {
+  return withRetry('getUser', async () => {
+    const raw = await activeDriver.getDocument('users', userId);
+    if (!raw || raw.workspaceId !== workspaceId) return null;
+    return stripWorkspaceField(raw) as unknown as UserProfile;
+  });
 }

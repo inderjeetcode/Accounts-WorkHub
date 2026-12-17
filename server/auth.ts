@@ -1,43 +1,55 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type { NextFunction, Request, Response } from 'express';
-import { readDb } from './store.ts';
-import type { UserProfile, UserRole } from '../src/types/workhub.ts';
+import {
+  type SessionRecord,
+  createSessionRecord,
+  deleteSessionRecord,
+  getSessionRecord,
+  getUserRecordById,
+} from './store.ts';
+import type { UserProfile } from '../src/types/workhub.ts';
 
 const SESSION_COOKIE_NAME = 'workhub_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 const BCRYPT_ROUNDS = 10;
 
-// In-memory runtime secret fallback when SESSION_SECRET env var is unset
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 let warnedMissingSessionSecret = false;
-const revokedTokens = new Set<string>();
 
-function getSigningSecret(): string {
-  const secret = process.env.SESSION_SECRET;
+function getConfiguredSessionSecret(): string | null {
+  const secret = process.env.SESSION_SECRET?.trim();
   if (secret && secret.length >= 16) {
     return secret;
   }
   if (process.env.NETLIFY && !warnedMissingSessionSecret) {
     warnedMissingSessionSecret = true;
     console.warn(
-      '[WorkHub Auth] SESSION_SECRET is missing or under 16 chars; sessions will invalidate on serverless cold starts.'
+      '[WorkHub Auth] SESSION_SECRET is missing or under 16 chars; relying on persistent Firestore session verification.'
     );
   }
-  return EPHEMERAL_SECRET;
+  return null;
 }
 
-export interface SessionPayload {
-  jti: string;
-  userId: string;
-  role: UserRole;
-  iat: number;
-  exp: number;
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function signTokenParts(sessionId: string, secretVerifier: string, secret: string): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${sessionId}.${secretVerifier}`)
+    .digest('base64url');
+}
+
+function safeEqualText(aText: string, bText: string): boolean {
+  const a = Buffer.from(aText, 'utf8');
+  const b = Buffer.from(bText, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
-  sessionJti?: string;
+  sessionId?: string;
 }
 
 export function hashPassword(plain: string): string {
@@ -48,100 +60,151 @@ export function verifyPassword(plain: string, hash: string): boolean {
   return bcrypt.compareSync(plain, hash);
 }
 
-export function signSessionToken(user: UserProfile): string {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const payload: SessionPayload = {
-    jti: crypto.randomUUID(),
+/**
+ * Creates a persistent Firestore session with an unpredictable 256-bit verifier.
+ * Uses SESSION_SECRET HMAC binding when configured and never falls back to a
+ * per-instance random signing key across serverless containers.
+ */
+export async function createSession(user: UserProfile): Promise<string> {
+  const sessionId = `ses_${crypto.randomBytes(16).toString('hex')}`;
+  const secretVerifier = crypto.randomBytes(32).toString('base64url');
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + SESSION_TTL_SECONDS * 1000;
+
+  await createSessionRecord({
+    sessionId,
     userId: user.userId,
     role: user.role,
-    iat: nowSec,
-    exp: nowSec + SESSION_TTL_SECONDS,
-  };
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', getSigningSecret())
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${sig}`;
+    tokenHash: sha256Hex(secretVerifier),
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(expiresAtMs).toISOString(),
+    expiresAtMs,
+  });
+
+  const secret = getConfiguredSessionSecret();
+  if (secret) {
+    const mac = signTokenParts(sessionId, secretVerifier, secret);
+    return `${sessionId}.${secretVerifier}.${mac}`;
+  }
+  return `${sessionId}.${secretVerifier}`;
 }
 
-export function verifySessionToken(token: string): SessionPayload | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 2) return null;
-    const [encoded, sig] = parts;
-    const expectedSig = crypto
-      .createHmac('sha256', getSigningSecret())
-      .update(encoded)
-      .digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expectedSig);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as SessionPayload;
-    if (!payload.userId || !payload.jti || !payload.exp) return null;
-    if (revokedTokens.has(payload.jti)) return null;
-    if (Math.floor(Date.now() / 1000) > payload.exp) return null;
-    return payload;
-  } catch {
+export async function verifySessionToken(
+  token: string
+): Promise<{ session: SessionRecord; userId: string } | null> {
+  const parts = token.split('.');
+  if (parts.length !== 2 && parts.length !== 3) {
     return null;
   }
+  const [sessionId, secretVerifier, mac] = parts;
+  if (!/^ses_[a-f0-9]{32}$/.test(sessionId) || !secretVerifier || secretVerifier.length < 32) {
+    return null;
+  }
+
+  const configuredSecret = getConfiguredSessionSecret();
+  if (configuredSecret) {
+    if (!mac) return null;
+    const expectedMac = signTokenParts(sessionId, secretVerifier, configuredSecret);
+    if (!safeEqualText(mac, expectedMac)) return null;
+  } else if (mac) {
+    return null;
+  }
+
+  // Propagates DatabaseConfigurationError / DatabaseUnavailableError so DB outages return 503, never 401
+  const session = await getSessionRecord(sessionId);
+  if (!session) return null;
+
+  if (Date.now() > session.expiresAtMs) {
+    deleteSessionRecord(sessionId).catch(() => {});
+    return null;
+  }
+
+  const expectedHash = sha256Hex(secretVerifier);
+  if (!safeEqualText(expectedHash, session.tokenHash)) {
+    return null;
+  }
+
+  return { session, userId: session.userId };
 }
 
-export function revokeSessionToken(token: string): void {
-  const payload = verifySessionToken(token);
-  if (payload?.jti) {
-    revokedTokens.add(payload.jti);
+export async function revokeSessionToken(token: string): Promise<void> {
+  const verified = await verifySessionToken(token);
+  if (verified?.session.sessionId) {
+    await deleteSessionRecord(verified.session.sessionId);
   }
 }
 
-export function setSessionCookie(res: Response, token: string): void {
-  const isHttps = Boolean(
-    process.env.NETLIFY ||
+function isRequestHttps(req: Request): boolean {
+  const protoHeader = (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim();
+  return Boolean(
+    req.secure ||
+      protoHeader === 'https' ||
+      process.env.NETLIFY ||
       process.env.URL?.startsWith('https://') ||
       process.env.APP_URL?.startsWith('https://') ||
       process.env.NODE_ENV === 'production'
   );
-  if (isHttps) {
-    res.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; Secure; SameSite=None; Partitioned`
-    );
-  } else {
-    res.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_TTL_SECONDS}; HttpOnly; SameSite=Lax`
-    );
-  }
 }
 
-export function clearSessionCookie(res: Response): void {
-  const isHttps = Boolean(
-    process.env.NETLIFY ||
-      process.env.URL?.startsWith('https://') ||
-      process.env.APP_URL?.startsWith('https://') ||
-      process.env.NODE_ENV === 'production'
-  );
+function shouldUseCrossSiteIframeCookie(req: Request, isHttps: boolean): boolean {
+  if (!isHttps || process.env.NETLIFY) return false;
+  const host = ((req.headers['x-forwarded-host'] as string) || req.headers.host || '').toLowerCase();
+  const fetchDest = (req.headers['sec-fetch-dest'] as string | undefined)?.toLowerCase();
+  const fetchSite = (req.headers['sec-fetch-site'] as string | undefined)?.toLowerCase();
+  return host.endsWith('.run.app') || fetchDest === 'iframe' || fetchSite === 'cross-site';
+}
+
+function buildCookieHeader(req: Request, value: string, maxAgeSeconds: number): string {
+  const isHttps = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+    'HttpOnly',
+  ];
   if (isHttps) {
-    res.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
-    );
-  } else {
-    res.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`
-    );
+    parts.push('Secure');
   }
+  if (shouldUseCrossSiteIframeCookie(req, isHttps)) {
+    parts.push('SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+export function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.setHeader('Set-Cookie', buildCookieHeader(req, token, SESSION_TTL_SECONDS));
+}
+
+export function clearSessionCookie(req: Request, res: Response): void {
+  res.setHeader('Set-Cookie', buildCookieHeader(req, '', 0));
 }
 
 export function extractTokenFromRequest(req: Request): string | null {
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
   }
   const cookies = (req as Request & { cookies?: Record<string, string> }).cookies;
   if (cookies && cookies[SESSION_COOKIE_NAME]) {
     return cookies[SESSION_COOKIE_NAME];
+  }
+  const rawCookieHeader = req.headers.cookie;
+  if (typeof rawCookieHeader === 'string') {
+    for (const pair of rawCookieHeader.split(';')) {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx === -1) continue;
+      const key = pair.slice(0, eqIdx).trim();
+      if (key === SESSION_COOKIE_NAME) {
+        try {
+          return decodeURIComponent(pair.slice(eqIdx + 1).trim());
+        } catch {
+          return pair.slice(eqIdx + 1).trim();
+        }
+      }
+    }
   }
   return null;
 }
@@ -213,14 +276,13 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Session expired or invalid.' });
-    return;
-  }
   try {
-    const db = await readDb();
-    const user = db.users.find((u) => u.userId === payload.userId);
+    const verified = await verifySessionToken(token);
+    if (!verified) {
+      res.status(401).json({ error: 'Session expired or invalid.' });
+      return;
+    }
+    const user = await getUserRecordById(verified.userId);
     if (!user) {
       res.status(401).json({ error: 'User account not found.' });
       return;
@@ -230,7 +292,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
       return;
     }
     req.user = user;
-    req.sessionJti = payload.jti;
+    req.sessionId = verified.session.sessionId;
     next();
   } catch (err) {
     next(err);

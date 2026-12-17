@@ -203,6 +203,10 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
     match /departments/{departmentId} {
       allow get: if isValidId(departmentId) && isActiveUser();
       allow list: if (isActiveUser() && existing().isActive == true) || isManager();
