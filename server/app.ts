@@ -18,7 +18,7 @@ import {
   verifyPassword,
 } from './auth.ts';
 import { DEFAULT_TIMEZONE, getTodayInTimezone, isValidDateString } from './dateUtils.ts';
-import { DatabaseConfigurationError, DatabaseUnavailableError } from './firebaseAdmin.ts';
+import { DatabaseConfigurationError, DatabaseUnavailableError } from './errors.ts';
 import {
   computeDashboardKPIs,
   computeEmployeePerformance,
@@ -29,6 +29,7 @@ import {
   generateReportBuffer,
   resolveDatePreset,
 } from './mis.ts';
+import { checkNeonConnectivityDiagnostic } from './postgres.ts';
 import {
   appendActivityLog,
   appendNotification,
@@ -138,6 +139,31 @@ export function createApp(): Express {
         status: 'ok',
         timezone: DEFAULT_TIMEZONE,
         database: { ok: dbHealth.ok, mode: dbHealth.mode },
+      });
+    })
+  );
+
+  // Temporary read-only Neon PostgreSQL connectivity diagnostic (Manager-only; leaves production on Firestore)
+  app.get(
+    '/api/admin/neon-connectivity',
+    requireAuth,
+    requireManager,
+    asyncHandler(async (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const storeInfo = getActiveStoreInfo();
+      const diagnostic = await checkNeonConnectivityDiagnostic();
+      res.status(diagnostic.ok ? 200 : 503).json({
+        status: diagnostic.ok ? 'connected' : 'failed',
+        ok: diagnostic.ok,
+        temporaryEndpoint: true,
+        activeProductionBackend: storeInfo.mode === 'postgres' ? 'postgres' : 'firestore',
+        pooledConnectionAcquired: diagnostic.pooledConnectionAcquired,
+        selectOneOk: diagnostic.selectOneOk,
+        databaseName: diagnostic.databaseName,
+        serverVersion: diagnostic.serverVersion,
+        latencyMs: diagnostic.latencyMs,
+        checkedAt: diagnostic.checkedAt,
+        ...(diagnostic.error ? { error: diagnostic.error } : {}),
       });
     })
   );
