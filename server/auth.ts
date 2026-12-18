@@ -24,7 +24,7 @@ function getConfiguredSessionSecret(): string | null {
   if (process.env.NETLIFY && !warnedMissingSessionSecret) {
     warnedMissingSessionSecret = true;
     console.warn(
-      '[WorkHub Auth] SESSION_SECRET is missing or under 16 chars; relying on persistent Firestore session verification.'
+      '[WorkHub Auth] SESSION_SECRET is missing or under 16 chars; relying on persistent PostgreSQL session verification.'
     );
   }
   return null;
@@ -61,7 +61,7 @@ export function verifyPassword(plain: string, hash: string): boolean {
 }
 
 /**
- * Creates a persistent Firestore session with an unpredictable 256-bit verifier.
+ * Creates a persistent PostgreSQL session with an unpredictable 256-bit verifier.
  * Uses SESSION_SECRET HMAC binding when configured and never falls back to a
  * per-instance random signing key across serverless containers.
  */

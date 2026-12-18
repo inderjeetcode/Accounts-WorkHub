@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Pool, types } from '@neondatabase/serverless';
 import { DatabaseConfigurationError, DatabaseUnavailableError } from './errors.ts';
+import { SCHEMA_SQL } from './schemaSql.ts';
 import {
   ALL_COLLECTIONS,
   type CollectionName,
@@ -69,6 +72,12 @@ function sanitizeConnectionErrors(message: string): string {
 }
 
 export function resolvePostgresConfig(): { connectionString: string; databaseName: string } {
+  const backend = process.env.DB_BACKEND?.trim().toLowerCase();
+  if (backend && backend !== 'postgres' && backend !== 'neon') {
+    throw new DatabaseConfigurationError(
+      `Unsupported DB_BACKEND "${backend}". Configure DB_BACKEND=postgres to use Neon PostgreSQL.`
+    );
+  }
   const raw = process.env.DATABASE_URL?.trim();
   if (!raw) {
     throw new DatabaseConfigurationError(
@@ -99,9 +108,11 @@ export function getNeonPool(): Pool {
   if (cachedPool) {
     cachedPool.end().catch(() => {});
   }
+  const rawMax = Number(process.env.PG_POOL_MAX);
+  const maxPool = Number.isFinite(rawMax) && rawMax >= 1 ? Math.min(20, Math.floor(rawMax)) : 5;
   const pool = new Pool({
     connectionString,
-    max: Math.max(1, Number(process.env.PG_POOL_MAX) || 5),
+    max: maxPool,
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 10_000,
   });
@@ -114,9 +125,14 @@ export function getNeonPool(): Pool {
 }
 
 let diagnosticPoolOverride: PgPoolLike | null = null;
+let testPoolOverride: PgPoolLike | null = null;
 
 export function setNeonDiagnosticPoolForTests(pool: PgPoolLike | null): void {
   diagnosticPoolOverride = pool;
+}
+
+export function setPostgresPoolForTests(pool: PgPoolLike | null): void {
+  testPoolOverride = pool;
 }
 
 export async function closeNeonPoolForTests(): Promise<void> {
@@ -212,6 +228,148 @@ export async function checkNeonConnectivityDiagnostic(poolOverride?: PgPoolLike)
       checkedAt,
       error: classifyDiagnosticError(err),
     };
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+}
+
+export function splitSchemaStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = '';
+  let inSingleQuote = false;
+  let inLineComment = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+      }
+      continue;
+    }
+
+    if (!inSingleQuote && ch === '-' && next === '-') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'") {
+      if (inSingleQuote && next === "'") {
+        current += "''";
+        i += 1;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      current += ch;
+      continue;
+    }
+
+    if (!inSingleQuote && ch === ';') {
+      const trimmed = current.trim();
+      if (trimmed) statements.push(trimmed);
+      current = '';
+      continue;
+    }
+
+    current += ch;
+  }
+
+  const trailing = current.trim();
+  if (trailing) statements.push(trailing);
+  return statements;
+}
+
+/**
+ * Safely ensures all required PostgreSQL tables & indexes exist on a fresh Neon database.
+ * - Verifies target database via `SELECT current_database()`
+ * - Uses advisory lock + transaction with `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`
+ * - Never drops tables or deletes existing records.
+ */
+export async function ensureFreshPostgresSchema(
+  poolOverride?: PgPoolLike
+): Promise<{ initializedNow: boolean; databaseName: string }> {
+  let client: PgPoolClient | null = null;
+  try {
+    const pool = poolOverride ?? testPoolOverride ?? (getNeonPool() as unknown as PgPoolLike);
+    client = await pool.connect();
+
+    const dbRes = await client.query<{ database_name?: string }>(
+      'SELECT current_database() AS database_name'
+    );
+    const databaseName = dbRes.rows[0]?.database_name ? String(dbRes.rows[0].database_name) : 'workhub';
+    if (!poolOverride && !testPoolOverride) {
+      const { databaseName: configuredDb } = resolvePostgresConfig();
+      if (configuredDb && databaseName && configuredDb !== databaseName) {
+        throw new DatabaseConfigurationError(
+          `Connected PostgreSQL database "${databaseName}" does not match configured database "${configuredDb}".`
+        );
+      }
+    }
+
+    const tblRes = await client.query<Record<string, string | null>>(
+      `SELECT
+         to_regclass('public.settings') AS settings_tbl,
+         to_regclass('public.departments') AS departments_tbl,
+         to_regclass('public.categories') AS categories_tbl,
+         to_regclass('public.users') AS users_tbl,
+         to_regclass('public.user_secrets') AS user_secrets_tbl,
+         to_regclass('public.sessions') AS sessions_tbl,
+         to_regclass('public.recurring_rules') AS recurring_rules_tbl,
+         to_regclass('public.tasks') AS tasks_tbl,
+         to_regclass('public.task_instances') AS task_instances_tbl,
+         to_regclass('public.task_comments') AS task_comments_tbl,
+         to_regclass('public.activity_logs') AS activity_logs_tbl,
+         to_regclass('public.notifications') AS notifications_tbl`
+    );
+    const tblRow = tblRes.rows[0] ?? {};
+    const requiredKeys = [
+      'settings_tbl',
+      'departments_tbl',
+      'categories_tbl',
+      'users_tbl',
+      'user_secrets_tbl',
+      'sessions_tbl',
+      'recurring_rules_tbl',
+      'tasks_tbl',
+      'task_instances_tbl',
+      'task_comments_tbl',
+      'activity_logs_tbl',
+      'notifications_tbl',
+    ];
+    const hasAllCoreTables = requiredKeys.every((k) => Boolean(tblRow[k]));
+    if (hasAllCoreTables) {
+      return { initializedNow: false, databaseName };
+    }
+
+    let ddl = SCHEMA_SQL;
+    const diskSchemaPath = path.resolve(process.cwd(), 'db', 'schema.sql');
+    if (fs.existsSync(diskSchemaPath)) {
+      ddl = fs.readFileSync(diskSchemaPath, 'utf8');
+    }
+    const statements = splitSchemaStatements(ddl);
+
+    await client.query('BEGIN');
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('workhub_schema_init'))");
+    for (const stmt of statements) {
+      await client.query(stmt);
+    }
+    await client.query('COMMIT');
+
+    return { initializedNow: true, databaseName };
+  } catch (err) {
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
+      throw err;
+    }
+    const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL schema error';
+    throw new DatabaseUnavailableError(`PostgreSQL schema initialization failed: ${msg}`, err);
   } finally {
     if (client) {
       client.release();
@@ -900,6 +1058,7 @@ export function createPostgresDriver(options?: {
 }): WorkHubStoreDriver {
   const getPool = (): PgPoolLike => {
     if (options?.pool) return options.pool;
+    if (testPoolOverride) return testPoolOverride;
     return getNeonPool() as unknown as PgPoolLike;
   };
 

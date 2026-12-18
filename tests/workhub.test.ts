@@ -4,15 +4,11 @@ import http from 'node:http';
 import { after, before, describe, it } from 'node:test';
 
 import { createApp } from '../server/app.ts';
-import {
-  DatabaseConfigurationError,
-  DatabaseUnavailableError,
-  resetAdminFirestoreForTests,
-  resolveFirebaseConfig,
-} from '../server/firebaseAdmin.ts';
+import { DatabaseConfigurationError, DatabaseUnavailableError } from '../server/errors.ts';
 import { runRecurrenceRollover } from '../server/recurrence.ts';
 import {
   ALL_COLLECTIONS,
+  createConfiguredDriver,
   createInMemoryFirestoreDriver,
   mutateDb,
   readDb,
@@ -66,62 +62,40 @@ async function apiCall(
   return { status: res.status, json, buffer };
 }
 
-describe('Firebase Admin Configuration & Error Safeguards', () => {
-  it('resolves projectId from service account JSON, unescapes private_key newlines, and fails on missing JSON', () => {
+describe('Neon PostgreSQL Configuration & Backend Guardrails', () => {
+  it('enforces Neon PostgreSQL backend and rejects missing DATABASE_URL or DB_BACKEND=firestore', async () => {
     const prevEnv = {
-      FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID,
-      FIRESTORE_DATABASE_ID: process.env.FIRESTORE_DATABASE_ID,
-      FIREBASE_SERVICE_ACCOUNT_JSON: process.env.FIREBASE_SERVICE_ACCOUNT_JSON,
+      DATABASE_URL: process.env.DATABASE_URL,
+      DB_BACKEND: process.env.DB_BACKEND,
     };
 
     try {
-      process.env.FIREBASE_PROJECT_ID = 'sample-workhub-test-project';
-      process.env.FIRESTORE_DATABASE_ID = 'sample-custom-db';
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
-        type: 'service_account',
-        project_id: 'sample-workhub-test-project',
-        client_email: 'firebase-adminsdk@sample-workhub-test-project.iam.gserviceaccount.com',
-        private_key: '-----BEGIN PRIVATE KEY-----\\nABC123\\n-----END PRIVATE KEY-----\\n',
-      });
+      const { resolvePostgresConfig } = await import('../server/postgres.ts');
+      process.env.DB_BACKEND = 'postgres';
+      process.env.DATABASE_URL = 'postgresql://user:pass@ep-demo.neon.tech/workhub?sslmode=require';
+      const cfg = resolvePostgresConfig();
+      assert.equal(cfg.databaseName, 'workhub');
 
-      const cfg = resolveFirebaseConfig();
-      assert.equal(cfg.projectId, 'sample-workhub-test-project');
-      assert.equal(cfg.databaseId, 'sample-custom-db');
-      assert.equal(
-        cfg.serviceAccount.private_key,
-        '-----BEGIN PRIVATE KEY-----\nABC123\n-----END PRIVATE KEY-----\n'
-      );
+      // Firestore backend is permanently disabled
+      process.env.DB_BACKEND = 'firestore';
+      assert.throws(() => createConfiguredDriver(), DatabaseConfigurationError);
+      assert.throws(() => resolvePostgresConfig(), DatabaseConfigurationError);
 
-      // Service account project_id takes precedence if FIREBASE_PROJECT_ID differs
-      process.env.FIREBASE_PROJECT_ID = 'sample-other-project';
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
-        type: 'service_account',
-        project_id: 'sample-alt-project-123',
-        client_email: 'firebase-adminsdk@sample-alt-project-123.iam.gserviceaccount.com',
-        private_key: '-----BEGIN PRIVATE KEY-----\\nXYZ789\\n-----END PRIVATE KEY-----\\n',
-      });
-      const userProjectCfg = resolveFirebaseConfig();
-      assert.equal(userProjectCfg.projectId, 'sample-alt-project-123');
-
-      // Missing service account JSON fails fast with DatabaseConfigurationError
-      delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-      assert.throws(() => resolveFirebaseConfig(), DatabaseConfigurationError);
+      // Missing DATABASE_URL fails cleanly with DatabaseConfigurationError
+      process.env.DB_BACKEND = 'postgres';
+      delete process.env.DATABASE_URL;
+      assert.throws(() => resolvePostgresConfig(), DatabaseConfigurationError);
     } finally {
-      if (prevEnv.FIREBASE_PROJECT_ID === undefined) delete process.env.FIREBASE_PROJECT_ID;
-      else process.env.FIREBASE_PROJECT_ID = prevEnv.FIREBASE_PROJECT_ID;
+      if (prevEnv.DATABASE_URL === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevEnv.DATABASE_URL;
 
-      if (prevEnv.FIRESTORE_DATABASE_ID === undefined) delete process.env.FIRESTORE_DATABASE_ID;
-      else process.env.FIRESTORE_DATABASE_ID = prevEnv.FIRESTORE_DATABASE_ID;
-
-      if (prevEnv.FIREBASE_SERVICE_ACCOUNT_JSON === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-      else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevEnv.FIREBASE_SERVICE_ACCOUNT_JSON;
-
-      resetAdminFirestoreForTests();
+      if (prevEnv.DB_BACKEND === undefined) delete process.env.DB_BACKEND;
+      else process.env.DB_BACKEND = prevEnv.DB_BACKEND;
     }
   });
 });
 
-describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A–K)', () => {
+describe('Accounts WorkHub Persistence & End-to-End Suite (Scenarios A–K)', () => {
   let managerToken = '';
   let empAToken = '';
   let empBToken = '';
@@ -835,83 +809,75 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
       setWorkspaceIdForTests('workhub_default');
     }
 
-    // DB outage returns HTTP 503 JSON — NEVER silently returns needsSetup:true or empty data
+    // DB outage / misconfiguration returns HTTP 503 JSON — NEVER silently falls back to needsSetup:true or Firestore
+    const prevDbBackend = process.env.DB_BACKEND;
+    try {
+      process.env.DB_BACKEND = 'firestore';
+      assert.throws(() => createConfiguredDriver(), DatabaseConfigurationError);
+    } finally {
+      if (prevDbBackend === undefined) delete process.env.DB_BACKEND;
+      else process.env.DB_BACKEND = prevDbBackend;
+    }
+
     setStoreDriverForTests({
-      mode: 'firebase-admin',
-      projectId: 'sample-test-project',
-      databaseId: 'inmemory-default',
+      mode: 'postgres',
+      projectId: 'neon-postgresql',
+      databaseId: 'workhub',
       async listCollection() {
-        throw new DatabaseUnavailableError('Simulated Firestore outage');
+        throw new DatabaseConfigurationError('Missing DATABASE_URL environment variable.');
       },
       async getDocument() {
-        throw new DatabaseUnavailableError('Simulated Firestore outage');
+        throw new DatabaseConfigurationError('Missing DATABASE_URL environment variable.');
       },
       async runTransactionalStateMutation() {
-        throw new DatabaseUnavailableError('Simulated Firestore outage');
+        throw new DatabaseConfigurationError('Missing DATABASE_URL environment variable.');
       },
       async ping() {
-        throw new DatabaseUnavailableError('Simulated Firestore outage');
+        throw new DatabaseConfigurationError('Missing DATABASE_URL environment variable.');
       },
     });
 
     try {
       const healthUnconfigured = await apiCall('/api/health');
       assert.equal(healthUnconfigured.status, 503);
+      assert.equal(healthUnconfigured.json.status, 'degraded');
+      assert.equal(healthUnconfigured.json.activeBackend, 'postgres');
+      assert.equal(healthUnconfigured.json.database.ok, false);
       assert.equal(healthUnconfigured.json.code, 'DatabaseConfigurationError');
 
       const bootDown = await apiCall('/api/auth/bootstrap-status');
       assert.equal(bootDown.status, 503);
-      assert.equal(bootDown.json.code, 'DatabaseUnavailableError');
+      assert.equal(bootDown.json.code, 'DatabaseConfigurationError');
       assert.equal(bootDown.json.needsSetup, undefined);
 
       setStoreDriverForTests({
-        mode: 'test-memory',
-        projectId: 'sample-test-project',
-        databaseId: 'inmemory-default',
+        mode: 'postgres',
+        projectId: 'neon-postgresql',
+        databaseId: 'workhub',
         async listCollection() {
-          throw new DatabaseUnavailableError('Simulated Firestore outage');
+          throw new DatabaseUnavailableError('Simulated Neon PostgreSQL outage');
         },
         async getDocument() {
-          throw new DatabaseUnavailableError('Simulated Firestore outage');
+          throw new DatabaseUnavailableError('Simulated Neon PostgreSQL outage');
         },
         async runTransactionalStateMutation() {
-          throw new DatabaseUnavailableError('Simulated Firestore outage');
+          throw new DatabaseUnavailableError('Simulated Neon PostgreSQL outage');
         },
         async ping() {
-          throw new DatabaseUnavailableError('Simulated Firestore outage');
+          throw new DatabaseUnavailableError('Simulated Neon PostgreSQL outage');
         },
       });
       const healthDown = await apiCall('/api/health');
       assert.equal(healthDown.status, 503);
+      assert.equal(healthDown.json.status, 'degraded');
+      assert.equal(healthDown.json.activeBackend, 'postgres');
+      assert.equal(healthDown.json.database.connected, false);
       assert.equal(healthDown.json.code, 'DatabaseUnavailableError');
 
-      // Quota exceeded (code 8 / RESOURCE_EXHAUSTED) must fail fast (1 call, zero retry amplification)
-      let quotaAttemptCount = 0;
-      setStoreDriverForTests({
-        mode: 'test-memory',
-        projectId: 'sample-test-project',
-        databaseId: 'inmemory-default',
-        async listCollection() {
-          quotaAttemptCount += 1;
-          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
-        },
-        async getDocument() {
-          quotaAttemptCount += 1;
-          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
-        },
-        async runTransactionalStateMutation() {
-          quotaAttemptCount += 1;
-          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
-        },
-        async ping() {
-          quotaAttemptCount += 1;
-          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
-        },
-      });
-      const quotaRes = await apiCall('/api/auth/bootstrap-status');
-      assert.equal(quotaRes.status, 503);
-      assert.equal(quotaAttemptCount, 1);
-      assert.match(quotaRes.json.error, /quota exceeded/i);
+      const bootstrapUnavailable = await apiCall('/api/auth/bootstrap-status');
+      assert.equal(bootstrapUnavailable.status, 503);
+      assert.equal(bootstrapUnavailable.json.code, 'DatabaseUnavailableError');
+      assert.equal(bootstrapUnavailable.json.needsSetup, undefined);
     } finally {
       setStoreDriverForTests(sharedDriver);
     }

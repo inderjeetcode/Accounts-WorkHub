@@ -11,7 +11,6 @@ import {
   DatabaseConfigurationError,
   DatabaseUnavailableError,
 } from './errors.ts';
-import { getAdminFirestore, resolveFirebaseConfig } from './firebaseAdmin.ts';
 import { createPostgresDriver } from './postgres.ts';
 import {
   ALL_COLLECTIONS,
@@ -29,7 +28,6 @@ import {
   createDefaultDepartments,
   createDefaultSettings,
   createInitialDatabaseState,
-  stripUndefined,
   stripWorkspaceField,
 } from './storeCore.ts';
 
@@ -51,173 +49,30 @@ export type {
   WorkHubStoreDriver,
 };
 
-const TRANSIENT_CODES = new Set([4, 10, 13, 14, 'ABORTED', 'DEADLINE_EXCEEDED', 'INTERNAL', 'UNAVAILABLE']);
-
-export function isQuotaExceededError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  if (code === 8 || code === 'RESOURCE_EXHAUSTED') return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg);
+function sanitizeErrorText(msg: string): string {
+  return msg.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgresql://[redacted]');
 }
 
-function isTransientFirestoreError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  if (isQuotaExceededError(err)) return false;
-  const code = (err as { code?: unknown }).code;
-  if (TRANSIENT_CODES.has(code as string | number)) return true;
-  const msg = err instanceof Error ? err.message : '';
-  return /ABORTED|DEADLINE_EXCEEDED|UNAVAILABLE|ECONNRESET|ETIMEDOUT/i.test(msg);
-}
-
-async function withRetry<T>(operationName: string, fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
-  let lastError: unknown;
-  const backendLabel = activeDriver.mode === 'postgres' ? 'PostgreSQL' : 'Firestore';
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      if (err instanceof DatabaseConfigurationError) {
-        throw err;
-      }
-      if (isQuotaExceededError(err)) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[${backendLabel}Store] ${operationName} quota exceeded: ${msg}`);
-        throw new DatabaseUnavailableError(
-          'Firestore daily free-tier quota exceeded (resets at midnight Pacific).',
-          err
-        );
-      }
-      if (err instanceof DatabaseUnavailableError && !isTransientFirestoreError(err)) {
-        throw err;
-      }
-      if (!isTransientFirestoreError(err) || attempt === maxAttempts) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[${backendLabel}Store] ${operationName} failed (attempt ${attempt}/${maxAttempts}): ${msg}`);
-        throw new DatabaseUnavailableError(
-          `${backendLabel} ${operationName} failed: ${err instanceof Error ? err.message : 'Unknown database error'}`,
-          err
-        );
-      }
-      const delayMs = 75 * attempt;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+async function runDbOp<T>(operationName: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
+      throw err;
     }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const safeMsg = sanitizeErrorText(rawMsg);
+    console.error(`[PostgresStore] ${operationName} failed: ${safeMsg}`);
+    throw new DatabaseUnavailableError(
+      `PostgreSQL ${operationName} failed: ${safeMsg || 'Database unavailable'}`,
+      err
+    );
   }
-  throw new DatabaseUnavailableError(`${backendLabel} ${operationName} failed`, lastError);
-}
-
-function createFirebaseAdminDriver(): FirestoreStoreDriver {
-  return {
-    mode: 'firebase-admin',
-    get projectId() {
-      return resolveFirebaseConfig().projectId;
-    },
-    get databaseId() {
-      return resolveFirebaseConfig().databaseId;
-    },
-    async listCollection(collection: CollectionName, workspaceId: string, pageSize = 500): Promise<StoredDoc[]> {
-      const db = getAdminFirestore();
-      const results: StoredDoc[] = [];
-      let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
-
-      while (true) {
-        let q: FirebaseFirestore.Query = db
-          .collection(collection)
-          .where('workspaceId', '==', workspaceId)
-          .limit(pageSize);
-        if (lastDoc) {
-          q = q.startAfter(lastDoc);
-        }
-        const snap = await q.get();
-        if (snap.empty) break;
-        for (const doc of snap.docs) {
-          results.push({ id: doc.id, data: doc.data() });
-        }
-        if (snap.size < pageSize) break;
-        lastDoc = snap.docs[snap.docs.length - 1];
-      }
-      return results;
-    },
-    async getDocument(collection: CollectionName | 'sessions', id: string): Promise<Record<string, unknown> | null> {
-      const db = getAdminFirestore();
-      const snap = await db.collection(collection).doc(id).get();
-      return snap.exists ? (snap.data() ?? null) : null;
-    },
-    async setDocument(
-      collection: CollectionName | 'sessions',
-      id: string,
-      data: Record<string, unknown>
-    ): Promise<void> {
-      const db = getAdminFirestore();
-      await db.collection(collection).doc(id).set(stripUndefined(data));
-    },
-    async deleteDocument(collection: CollectionName | 'sessions', id: string): Promise<void> {
-      const db = getAdminFirestore();
-      await db.collection(collection).doc(id).delete();
-    },
-    async runTransactionalStateMutation<T>(
-      workspaceId: string,
-      fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>
-    ): Promise<T> {
-      const db = getAdminFirestore();
-      // Read collections via cursor pagination before transaction, and read critical anchor docs inside tx
-      const rawCollections = {} as Record<CollectionName, StoredDoc[]>;
-      for (const col of ALL_COLLECTIONS) {
-        rawCollections[col] = await this.listCollection(col, workspaceId);
-      }
-      const { state: baseState, initializedDefaults } = buildStateFromCollections(rawCollections, workspaceId);
-      const beforeSnapshot = JSON.parse(JSON.stringify(baseState)) as DatabaseState;
-      const { nextState, result } = await fn(baseState);
-      const ops = computeDiffOps(beforeSnapshot, nextState, workspaceId, initializedDefaults);
-
-      if (ops.length === 0) {
-        return result;
-      }
-
-      if (ops.length <= 450) {
-        await db.runTransaction(async (tx) => {
-          // Ensure settings workspace doc is locked in the transaction to serialize concurrent critical mutations
-          const settingsRef = db.collection('settings').doc(workspaceId);
-          await tx.get(settingsRef);
-
-          for (const op of ops) {
-            const ref = db.collection(op.collection).doc(op.id);
-            if (op.type === 'set' && op.data) {
-              tx.set(ref, op.data);
-            } else if (op.type === 'delete') {
-              tx.delete(ref);
-            }
-          }
-        });
-      } else {
-        for (let i = 0; i < ops.length; i += 450) {
-          const chunk = ops.slice(i, i + 450);
-          const batch = db.batch();
-          for (const op of chunk) {
-            const ref = db.collection(op.collection).doc(op.id);
-            if (op.type === 'set' && op.data) {
-              batch.set(ref, op.data);
-            } else if (op.type === 'delete') {
-              batch.delete(ref);
-            }
-          }
-          await batch.commit();
-        }
-      }
-
-      return result;
-    },
-    async ping(workspaceId: string): Promise<void> {
-      const db = getAdminFirestore();
-      await db.collection('settings').doc(workspaceId).get();
-    },
-  };
 }
 
 /**
- * In-memory Firestore-compatible driver strictly for automated unit/integration testing
- * when live service-account credentials are not present in the CI/sandbox environment.
+ * In-memory store driver strictly for isolated automated unit testing via setStoreDriverForTests.
+ * Never used in production or fallback paths.
  */
 export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
   _dumpCollections(): Record<CollectionName, Map<string, Record<string, unknown>>>;
@@ -317,18 +172,26 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
 }
 
 /**
- * Keeps Firestore as the default production driver until DB_BACKEND=postgres is explicitly set
- * after data migration and verification.
+ * Neon PostgreSQL is the sole active production database driver.
+ * Firestore/Firebase backends are disabled; DB_BACKEND must be 'postgres' (or unset, defaulting to 'postgres').
  */
 export function createConfiguredDriver(): WorkHubStoreDriver {
   const backend = process.env.DB_BACKEND?.trim().toLowerCase();
-  if (backend === 'postgres' || backend === 'neon') {
-    return createPostgresDriver();
+  if (backend && backend !== 'postgres' && backend !== 'neon') {
+    throw new DatabaseConfigurationError(
+      `Unsupported DB_BACKEND "${backend}". Accounts WorkHub runs exclusively on Neon PostgreSQL (DB_BACKEND=postgres).`
+    );
   }
-  return createFirebaseAdminDriver();
+  return createPostgresDriver();
 }
 
-let activeDriver: WorkHubStoreDriver = createConfiguredDriver();
+let activeDriver: WorkHubStoreDriver = (() => {
+  const backend = process.env.DB_BACKEND?.trim().toLowerCase();
+  if (backend && backend !== 'postgres' && backend !== 'neon') {
+    return createPostgresDriver();
+  }
+  return createConfiguredDriver();
+})();
 let activeWorkspaceId = DEFAULT_WORKSPACE_ID;
 
 export function setStoreDriverForTests(driver: WorkHubStoreDriver | null): void {
@@ -345,33 +208,16 @@ export function getActiveStoreInfo(): {
   databaseId: string;
   workspaceId: string;
 } {
-  if (activeDriver.mode === 'test-memory' || activeDriver.mode === 'postgres') {
-    return {
-      mode: activeDriver.mode,
-      projectId: activeDriver.projectId,
-      databaseId: activeDriver.databaseId,
-      workspaceId: activeWorkspaceId,
-    };
-  }
-  let resolvedProject = process.env.FIREBASE_PROJECT_ID?.trim() || 'unconfigured';
-  let resolvedDb = process.env.FIRESTORE_DATABASE_ID?.trim() || 'default';
-  try {
-    const cfg = resolveFirebaseConfig();
-    resolvedProject = cfg.projectId;
-    resolvedDb = cfg.databaseId;
-  } catch {
-    // fallback if config unavailable at call time
-  }
   return {
     mode: activeDriver.mode,
-    projectId: resolvedProject,
-    databaseId: resolvedDb,
+    projectId: activeDriver.projectId,
+    databaseId: activeDriver.databaseId,
     workspaceId: activeWorkspaceId,
   };
 }
 
 export async function readDb(workspaceId = activeWorkspaceId): Promise<DatabaseState> {
-  return withRetry('readDb', async () => {
+  return runDbOp('readDb', async () => {
     const rawCollections = {} as Record<CollectionName, StoredDoc[]>;
     for (const col of ALL_COLLECTIONS) {
       rawCollections[col] = await activeDriver.listCollection(col, workspaceId);
@@ -385,7 +231,7 @@ export async function mutateDb<T>(
   mutator: (db: DatabaseState) => T | Promise<T>,
   workspaceId = activeWorkspaceId
 ): Promise<T> {
-  return withRetry('mutateDb', async () => {
+  return runDbOp('mutateDb', async () => {
     return activeDriver.runTransactionalStateMutation(workspaceId, async (db) => {
       const result = await mutator(db);
       return { nextState: db, result };
@@ -394,7 +240,7 @@ export async function mutateDb<T>(
 }
 
 export async function getSettingsRecord(workspaceId = activeWorkspaceId): Promise<WorkspaceSettings> {
-  return withRetry('getSettings', async () => {
+  return runDbOp('getSettings', async () => {
     const raw = await activeDriver.getDocument('settings', workspaceId);
     if (!raw || raw.workspaceId !== workspaceId) {
       return createDefaultSettings();
@@ -404,7 +250,7 @@ export async function getSettingsRecord(workspaceId = activeWorkspaceId): Promis
 }
 
 export async function listWorkspaceUsers(workspaceId = activeWorkspaceId): Promise<UserProfile[]> {
-  return withRetry('listUsers', async () => {
+  return runDbOp('listUsers', async () => {
     const docs = await activeDriver.listCollection('users', workspaceId);
     return docs.map((d) => stripWorkspaceField(d.data) as unknown as UserProfile);
   });
@@ -414,7 +260,7 @@ export async function getUserSecretById(
   userId: string,
   workspaceId = activeWorkspaceId
 ): Promise<UserSecret | null> {
-  return withRetry('getUserSecret', async () => {
+  return runDbOp('getUserSecret', async () => {
     const raw = await activeDriver.getDocument('userSecrets', userId);
     if (!raw || raw.workspaceId !== workspaceId) return null;
     return stripWorkspaceField(raw) as unknown as UserSecret;
@@ -427,7 +273,7 @@ export async function readMetadataState(workspaceId = activeWorkspaceId): Promis
   settings: WorkspaceSettings;
   users: UserProfile[];
 }> {
-  return withRetry('readMetadata', async () => {
+  return runDbOp('readMetadata', async () => {
     const [deptDocs, catDocs, settingsDoc, userDocs] = await Promise.all([
       activeDriver.listCollection('departments', workspaceId),
       activeDriver.listCollection('categories', workspaceId),
@@ -457,7 +303,7 @@ export async function listWorkspaceNotifications(
   userId: string,
   workspaceId = activeWorkspaceId
 ): Promise<AppNotification[]> {
-  return withRetry('listNotifications', async () => {
+  return runDbOp('listNotifications', async () => {
     const docs = await activeDriver.listCollection('notifications', workspaceId);
     return docs
       .map((d) => stripWorkspaceField(d.data) as unknown as AppNotification)
@@ -468,10 +314,9 @@ export async function listWorkspaceNotifications(
 
 /**
  * Ensures default workspace settings, departments, and categories exist ONLY if missing.
- * Checks the settings anchor doc first (1 read) to avoid scanning all 11 collections.
  */
 export async function ensureWorkspaceDefaults(workspaceId = activeWorkspaceId): Promise<void> {
-  const existingSettings = await withRetry('checkWorkspaceDefaults', () =>
+  const existingSettings = await runDbOp('checkWorkspaceDefaults', () =>
     activeDriver.getDocument('settings', workspaceId)
   );
   if (existingSettings && existingSettings.workspaceId === workspaceId) {
@@ -490,18 +335,7 @@ export async function checkDatabaseHealth(workspaceId = activeWorkspaceId): Prom
   databaseId: string;
   workspaceId: string;
 }> {
-  if (activeDriver.mode === 'firebase-admin') {
-    const cfg = resolveFirebaseConfig();
-    await withRetry('ping', () => activeDriver.ping(workspaceId), 2);
-    return {
-      ok: true,
-      mode: activeDriver.mode,
-      projectId: cfg.projectId,
-      databaseId: cfg.databaseId,
-      workspaceId,
-    };
-  }
-  await activeDriver.ping(workspaceId);
+  await runDbOp('ping', () => activeDriver.ping(workspaceId));
   return {
     ok: true,
     mode: activeDriver.mode,
@@ -516,7 +350,7 @@ export async function createSessionRecord(
   workspaceId = activeWorkspaceId
 ): Promise<SessionRecord> {
   const full: SessionRecord = { ...session, workspaceId };
-  await withRetry('createSession', async () => {
+  await runDbOp('createSession', async () => {
     if (!activeDriver.setDocument) {
       throw new DatabaseUnavailableError('Session storage driver does not support writes.');
     }
@@ -529,7 +363,7 @@ export async function getSessionRecord(
   sessionId: string,
   workspaceId = activeWorkspaceId
 ): Promise<SessionRecord | null> {
-  return withRetry('getSession', async () => {
+  return runDbOp('getSession', async () => {
     const raw = await activeDriver.getDocument('sessions', sessionId);
     if (!raw || raw.workspaceId !== workspaceId) return null;
     return raw as unknown as SessionRecord;
@@ -537,7 +371,7 @@ export async function getSessionRecord(
 }
 
 export async function deleteSessionRecord(sessionId: string): Promise<void> {
-  await withRetry('deleteSession', async () => {
+  await runDbOp('deleteSession', async () => {
     if (activeDriver.deleteDocument) {
       await activeDriver.deleteDocument('sessions', sessionId);
     }
@@ -548,7 +382,7 @@ export async function getUserRecordById(
   userId: string,
   workspaceId = activeWorkspaceId
 ): Promise<UserProfile | null> {
-  return withRetry('getUser', async () => {
+  return runDbOp('getUser', async () => {
     const raw = await activeDriver.getDocument('users', userId);
     if (!raw || raw.workspaceId !== workspaceId) return null;
     return stripWorkspaceField(raw) as unknown as UserProfile;

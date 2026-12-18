@@ -29,7 +29,7 @@ import {
   generateReportBuffer,
   resolveDatePreset,
 } from './mis.ts';
-import { checkNeonConnectivityDiagnostic } from './postgres.ts';
+import { checkNeonConnectivityDiagnostic, ensureFreshPostgresSchema } from './postgres.ts';
 import {
   appendActivityLog,
   appendNotification,
@@ -39,6 +39,7 @@ import {
   spawnOccurrenceForRule,
 } from './recurrence.ts';
 import {
+  type DatabaseState,
   checkDatabaseHealth,
   ensureWorkspaceDefaults,
   getActiveStoreInfo,
@@ -76,36 +77,93 @@ const VALID_PRIORITIES: TaskPriority[] = ['URGENT', 'HIGH', 'MEDIUM', 'LOW'];
 const VALID_STATUSES: TaskStatus[] = ['TO_DO', 'IN_PROGRESS', 'COMPLETED'];
 const VALID_FREQUENCIES: TaskFrequency[] = ['ONE_TIME', 'DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'];
 
+function readBootstrapEnvConfig():
+  | { configured: false }
+  | { configured: true; fullName: string; username: string; password: string } {
+  const rawUser = process.env.BOOTSTRAP_MANAGER_USERNAME?.trim() ?? '';
+  const rawPass = process.env.BOOTSTRAP_MANAGER_PASSWORD ?? '';
+  const rawName = process.env.BOOTSTRAP_MANAGER_NAME?.trim() || 'Accounts Manager';
+
+  if (!rawUser && !rawPass) {
+    return { configured: false };
+  }
+  if (!rawUser || !/^[a-zA-Z0-9_.-]{3,50}$/.test(rawUser)) {
+    throw new DatabaseConfigurationError(
+      'Invalid BOOTSTRAP_MANAGER_USERNAME configuration (must be 3-50 alphanumeric/._- chars).'
+    );
+  }
+  if (!rawPass || rawPass.length < 8) {
+    throw new DatabaseConfigurationError(
+      'Invalid BOOTSTRAP_MANAGER_PASSWORD configuration (must be at least 8 characters).'
+    );
+  }
+  return {
+    configured: true,
+    fullName: rawName.slice(0, 120),
+    username: rawUser.toLowerCase(),
+    password: rawPass,
+  };
+}
+
+/**
+ * Idempotently creates the initial Manager inside an existing transactional state if
+ * BOOTSTRAP_MANAGER_* env vars are configured and no Manager exists yet.
+ * Never overwrites an existing Manager and always hashes the password with bcrypt.
+ */
+export function bootstrapManagerInState(db: DatabaseState): boolean {
+  const cfg = readBootstrapEnvConfig();
+  if (!cfg.configured) return false;
+
+  const hasManager = db.users.some((u) => u.role === 'MANAGER');
+  if (hasManager) return false;
+
+  const existingByUsername = db.users.some((u) => u.username.toLowerCase() === cfg.username);
+  if (existingByUsername) return false;
+
+  const now = new Date().toISOString();
+  const userId = makeId('usr');
+  const deptId = db.departments[0]?.departmentId ?? 'dept_accounts';
+  db.users.push({
+    userId,
+    fullName: cfg.fullName,
+    username: cfg.username,
+    role: 'MANAGER',
+    departmentId: deptId,
+    isActive: true,
+    themePreference: 'light',
+    notificationsEnabled: true,
+    createdAt: now,
+    updatedAt: now,
+  });
+  db.userSecrets.push({
+    userId,
+    passwordHash: hashPassword(cfg.password),
+    updatedAt: now,
+  });
+  return true;
+}
+
 export async function ensureBootstrapManagerFromEnv(): Promise<void> {
-  const envUser = process.env.BOOTSTRAP_MANAGER_USERNAME?.trim();
-  const envPass = process.env.BOOTSTRAP_MANAGER_PASSWORD;
-  const envName = process.env.BOOTSTRAP_MANAGER_NAME?.trim() || 'Accounts Manager';
-  if (!envUser || !envPass || envPass.length < 8) return;
+  const cfg = readBootstrapEnvConfig();
+  if (!cfg.configured) return;
 
   await mutateDb((db) => {
-    const hasManager = db.users.some((u) => u.role === 'MANAGER');
-    if (hasManager) return;
-    const now = new Date().toISOString();
-    const userId = makeId('usr');
-    const deptId = db.departments[0]?.departmentId ?? 'dept_accounts';
-    db.users.push({
-      userId,
-      fullName: envName,
-      username: envUser.toLowerCase(),
-      role: 'MANAGER',
-      departmentId: deptId,
-      isActive: true,
-      themePreference: 'light',
-      notificationsEnabled: true,
-      createdAt: now,
-      updatedAt: now,
-    });
-    db.userSecrets.push({
-      userId,
-      passwordHash: hashPassword(envPass),
-      updatedAt: now,
-    });
+    bootstrapManagerInState(db);
   });
+}
+
+export async function initializeWorkspaceAtColdStart(): Promise<{ todayDate: string }> {
+  if (getActiveStoreInfo().mode === 'postgres') {
+    await ensureFreshPostgresSchema();
+  }
+  const todayDate = await mutateDb((db) => {
+    bootstrapManagerInState(db);
+    if (db.settings.autoRolloverEnabled) {
+      runRecurrenceRollover(db);
+    }
+    return getTodayInTimezone(db.settings.timezone || DEFAULT_TIMEZONE);
+  });
+  return { todayDate };
 }
 
 export function createApp(): Express {
@@ -130,20 +188,28 @@ export function createApp(): Express {
   app.use(cookieParser());
   app.use('/api', verifyCsrfForCookieMutations);
 
-  // Healthcheck (verifies Firestore connection without exposing internal project identifiers)
+  // Healthcheck (verifies active Neon PostgreSQL connectivity without exposing credentials)
   app.get(
     '/api/health',
     asyncHandler(async (_req, res) => {
       const dbHealth = await checkDatabaseHealth();
+      const backend = dbHealth.mode === 'postgres' ? 'postgres' : dbHealth.mode;
       res.json({
         status: 'ok',
         timezone: DEFAULT_TIMEZONE,
-        database: { ok: dbHealth.ok, mode: dbHealth.mode },
+        activeBackend: backend,
+        database: {
+          ok: dbHealth.ok,
+          available: dbHealth.ok,
+          backend,
+          mode: dbHealth.mode,
+          connected: true,
+        },
       });
     })
   );
 
-  // Temporary read-only Neon PostgreSQL connectivity diagnostic (Manager-only; leaves production on Firestore)
+  // Read-only Neon PostgreSQL connectivity diagnostic (Manager-only)
   app.get(
     '/api/admin/neon-connectivity',
     requireAuth,
@@ -156,7 +222,7 @@ export function createApp(): Express {
         status: diagnostic.ok ? 'connected' : 'failed',
         ok: diagnostic.ok,
         temporaryEndpoint: true,
-        activeProductionBackend: storeInfo.mode === 'postgres' ? 'postgres' : 'firestore',
+        activeProductionBackend: storeInfo.mode === 'postgres' ? 'postgres' : storeInfo.mode,
         pooledConnectionAcquired: diagnostic.pooledConnectionAcquired,
         selectOneOk: diagnostic.selectOneOk,
         databaseName: diagnostic.databaseName,
@@ -1749,10 +1815,23 @@ export function createApp(): Express {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
       console.error('[WorkHub API] Database error:', err.message);
+      const isHealth = req.path === '/health' || req.path === '/api/health';
       res.status(503).json({
+        ...(isHealth
+          ? {
+              status: 'degraded',
+              activeBackend: 'postgres',
+              database: {
+                ok: false,
+                available: false,
+                backend: 'postgres',
+                connected: false,
+              },
+            }
+          : {}),
         error: err.message,
         code: err.name,
       });

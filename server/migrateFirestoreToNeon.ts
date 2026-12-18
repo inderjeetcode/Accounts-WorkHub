@@ -18,9 +18,16 @@ import {
   type SessionRecord,
   type StoredDoc,
   createDefaultSettings,
-  isQuotaExceededError,
 } from './store.ts';
 import { stripUndefined } from './storeCore.ts';
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 8 || code === 'RESOURCE_EXHAUSTED') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg);
+}
 
 export type MigrationTableKey = CollectionName | 'sessions';
 

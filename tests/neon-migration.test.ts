@@ -3,9 +3,10 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { after, before, describe, it } from 'node:test';
 
-import { createApp } from '../server/app.ts';
+import { createApp, ensureBootstrapManagerFromEnv } from '../server/app.ts';
 import { addDays, getTodayInTimezone } from '../server/dateUtils.ts';
 import { DatabaseConfigurationError, DatabaseUnavailableError } from '../server/errors.ts';
+import { handler as netlifyHandler, resetNetlifyInitForTests } from '../netlify/functions/api.ts';
 import {
   type FirestoreCollectionReader,
   applyPostgresSchema,
@@ -20,8 +21,10 @@ import {
   type PgQueryResult,
   closeNeonPoolForTests,
   createPostgresDriver,
+  ensureFreshPostgresSchema,
   resolvePostgresConfig,
   setNeonDiagnosticPoolForTests,
+  setPostgresPoolForTests,
 } from '../server/postgres.ts';
 import {
   type StoredDoc,
@@ -68,6 +71,7 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
     { run_id: string; table_name: string; batch_index: number; inserted_count: number; duplicate_count: number }
   >();
   const appliedDdlStatements: string[] = [];
+  const createdTables = new Set<string>();
   const txEvents: string[] = [];
   const advisoryLocks: string[] = [];
 
@@ -168,7 +172,32 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
         if (upper.startsWith('SELECT CURRENT_DATABASE()')) {
           return { rows: [{ db: 'workhub', pg_version: 'PostgreSQL 16 (Neon Mock)' } as unknown as R], rowCount: 1 };
         }
-        if (upper.startsWith('CREATE TABLE IF NOT EXISTS') || upper.startsWith('CREATE INDEX IF NOT EXISTS') || upper.startsWith('CREATE UNIQUE INDEX IF NOT EXISTS')) {
+        if (upper.startsWith('SELECT TO_REGCLASS')) {
+          const row: Record<string, string | null> = {
+            settings_tbl: createdTables.has('settings') ? 'settings' : null,
+            departments_tbl: createdTables.has('departments') ? 'departments' : null,
+            categories_tbl: createdTables.has('categories') ? 'categories' : null,
+            users_tbl: createdTables.has('users') ? 'users' : null,
+            user_secrets_tbl: createdTables.has('user_secrets') ? 'user_secrets' : null,
+            sessions_tbl: createdTables.has('sessions') ? 'sessions' : null,
+            recurring_rules_tbl: createdTables.has('recurring_rules') ? 'recurring_rules' : null,
+            tasks_tbl: createdTables.has('tasks') ? 'tasks' : null,
+            task_instances_tbl: createdTables.has('task_instances') ? 'task_instances' : null,
+            task_comments_tbl: createdTables.has('task_comments') ? 'task_comments' : null,
+            activity_logs_tbl: createdTables.has('activity_logs') ? 'activity_logs' : null,
+            notifications_tbl: createdTables.has('notifications') ? 'notifications' : null,
+          };
+          return { rows: [row as unknown as R], rowCount: 1 };
+        }
+        if (upper.startsWith('CREATE TABLE IF NOT EXISTS')) {
+          appliedDdlStatements.push(sql);
+          const tblMatch = sql.match(/^CREATE TABLE IF NOT EXISTS ([a-z_]+)/i);
+          if (tblMatch) {
+            createdTables.add(tblMatch[1].toLowerCase());
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        if (upper.startsWith('CREATE INDEX IF NOT EXISTS') || upper.startsWith('CREATE UNIQUE INDEX IF NOT EXISTS')) {
           appliedDdlStatements.push(sql);
           return { rows: [], rowCount: 0 };
         }
@@ -558,7 +587,7 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
 }
 
 describe('Neon PostgreSQL Configuration & Safe Cutover Flag', () => {
-  it('validates DATABASE_URL, redacts URI credentials on errors, and preserves Firestore default until DB_BACKEND=postgres', () => {
+  it('validates DATABASE_URL, enforces Neon PostgreSQL as the only production backend, and rejects Firestore', () => {
     const prevUrl = process.env.DATABASE_URL;
     const prevBackend = process.env.DB_BACKEND;
 
@@ -573,16 +602,17 @@ describe('Neon PostgreSQL Configuration & Safe Cutover Flag', () => {
       const cfg = resolvePostgresConfig();
       assert.equal(cfg.databaseName, 'workhub');
 
-      // Critical safety guarantee: even if DATABASE_URL is configured, production stays on Firestore
-      // unless DB_BACKEND is explicitly switched to 'postgres' or 'neon'.
+      // Neon PostgreSQL is active by default even if DB_BACKEND is omitted, and also when DB_BACKEND=postgres/neon.
       delete process.env.DB_BACKEND;
-      assert.equal(createConfiguredDriver().mode, 'firebase-admin');
-
-      process.env.DB_BACKEND = 'firestore';
-      assert.equal(createConfiguredDriver().mode, 'firebase-admin');
+      assert.equal(createConfiguredDriver().mode, 'postgres');
 
       process.env.DB_BACKEND = 'postgres';
       assert.equal(createConfiguredDriver().mode, 'postgres');
+
+      // Legacy Firestore backend is disabled.
+      process.env.DB_BACKEND = 'firestore';
+      assert.throws(() => createConfiguredDriver(), DatabaseConfigurationError);
+      assert.throws(() => resolvePostgresConfig(), DatabaseConfigurationError);
     } finally {
       if (prevUrl === undefined) delete process.env.DATABASE_URL;
       else process.env.DATABASE_URL = prevUrl;
@@ -1418,7 +1448,7 @@ describe('Temporary Admin-Authenticated Neon Connectivity Diagnostic Endpoint', 
     assert.equal(res.json.status, 'connected');
     assert.equal(res.json.ok, true);
     assert.equal(res.json.temporaryEndpoint, true);
-    assert.equal(res.json.activeProductionBackend, 'firestore');
+    assert.equal(res.json.activeProductionBackend, 'test-memory');
     assert.equal(res.json.pooledConnectionAcquired, true);
     assert.equal(res.json.selectOneOk, true);
     assert.equal(res.json.databaseName, 'workhub');
@@ -1430,9 +1460,6 @@ describe('Temporary Admin-Authenticated Neon Connectivity Diagnostic Endpoint', 
       'SELECT 1 AS select_one',
       'SELECT current_database() AS database_name, version() AS server_version',
     ]);
-
-    // Active production backend was never switched away from Firestore
-    assert.notEqual(getActiveStoreInfo().mode, 'postgres');
   });
 
   it('reports connection failure (503) safely when DATABASE_URL is missing or pool fails without leaking credentials', async () => {
@@ -1449,7 +1476,7 @@ describe('Temporary Admin-Authenticated Neon Connectivity Diagnostic Endpoint', 
       assert.equal(missingRes.json.selectOneOk, false);
       assert.equal(missingRes.json.databaseName, null);
       assert.equal(missingRes.json.serverVersion, null);
-      assert.equal(missingRes.json.activeProductionBackend, 'firestore');
+      assert.equal(missingRes.json.activeProductionBackend, 'test-memory');
       assert.match(missingRes.json.error, /Missing DATABASE_URL/i);
 
       // Case 2: Auth failure containing URI credentials must be scrubbed from HTTP response
@@ -1507,4 +1534,192 @@ describe('Temporary Admin-Authenticated Neon Connectivity Diagnostic Endpoint', 
     }
   });
 });
+
+describe('Fresh Neon Database Schema, Idempotent Manager Bootstrap & Netlify Handler', () => {
+  it('initializes empty schema once safely without deleting records on subsequent runs', async () => {
+    const freshPool = createStatefulPgPoolHarness();
+    const first = await ensureFreshPostgresSchema(freshPool);
+    assert.equal(first.initializedNow, true);
+    assert.equal(first.databaseName, 'workhub');
+    assert.ok(freshPool.appliedDdlStatements.some((s) => s.includes('CREATE TABLE IF NOT EXISTS settings')));
+    assert.ok(freshPool.appliedDdlStatements.some((s) => s.includes('CREATE TABLE IF NOT EXISTS notifications')));
+
+    // Insert a sample row to verify idempotent second check never drops or deletes records
+    freshPool.tables.departments.set('dept_custom', {
+      department_id: 'dept_custom',
+      workspace_id: 'workhub_default',
+      name: 'Treasury',
+      is_active: true,
+      created_at: '2026-12-18T00:00:00.000Z',
+    });
+
+    const ddlCountBefore = freshPool.appliedDdlStatements.length;
+    const second = await ensureFreshPostgresSchema(freshPool);
+    assert.equal(second.initializedNow, false);
+    assert.equal(freshPool.appliedDdlStatements.length, ddlCountBefore);
+    assert.ok(freshPool.tables.departments.has('dept_custom'));
+  });
+
+  it('creates one bcrypt-hashed initial manager concurrently, rejects partial credentials, and never overwrites', async () => {
+    const freshPool = createStatefulPgPoolHarness();
+    await applyPostgresSchema(freshPool);
+    const pgDriver = createPostgresDriver({ pool: freshPool, databaseName: 'workhub' });
+    setStoreDriverForTests(pgDriver);
+
+    const prevName = process.env.BOOTSTRAP_MANAGER_NAME;
+    const prevUser = process.env.BOOTSTRAP_MANAGER_USERNAME;
+    const prevPass = process.env.BOOTSTRAP_MANAGER_PASSWORD;
+
+    try {
+      // Partial configuration is rejected clearly without leaking values
+      process.env.BOOTSTRAP_MANAGER_USERNAME = 'partial.mgr';
+      delete process.env.BOOTSTRAP_MANAGER_PASSWORD;
+      await assert.rejects(() => ensureBootstrapManagerFromEnv(), DatabaseConfigurationError);
+
+      process.env.BOOTSTRAP_MANAGER_NAME = 'Chief Accounts Officer';
+      process.env.BOOTSTRAP_MANAGER_USERNAME = 'chief.accounts';
+      process.env.BOOTSTRAP_MANAGER_PASSWORD = 'FreshNeonPass!2026';
+
+      // Parallel bootstrap invocations must only produce 1 manager
+      await Promise.all([ensureBootstrapManagerFromEnv(), ensureBootstrapManagerFromEnv()]);
+      assert.equal(freshPool.tables.users.size, 1);
+      assert.equal(freshPool.tables.user_secrets.size, 1);
+
+      const createdMgr = Array.from(freshPool.tables.users.values())[0];
+      assert.equal(createdMgr.role, 'MANAGER');
+      assert.equal(createdMgr.username, 'chief.accounts');
+      const secret = freshPool.tables.user_secrets.get(String(createdMgr.user_id));
+      assert.ok(secret);
+      assert.notEqual(secret.password_hash, 'FreshNeonPass!2026');
+      assert.ok(String(secret.password_hash).startsWith('$2'));
+
+      // Changing bootstrap env vars later must NEVER overwrite existing manager
+      process.env.BOOTSTRAP_MANAGER_USERNAME = 'other.mgr';
+      process.env.BOOTSTRAP_MANAGER_PASSWORD = 'OtherStrongPass!2026';
+      await ensureBootstrapManagerFromEnv();
+      assert.equal(freshPool.tables.users.size, 1);
+      const afterMgr = Array.from(freshPool.tables.users.values())[0];
+      assert.equal(afterMgr.username, 'chief.accounts');
+    } finally {
+      setStoreDriverForTests(null);
+      if (prevName === undefined) delete process.env.BOOTSTRAP_MANAGER_NAME;
+      else process.env.BOOTSTRAP_MANAGER_NAME = prevName;
+      if (prevUser === undefined) delete process.env.BOOTSTRAP_MANAGER_USERNAME;
+      else process.env.BOOTSTRAP_MANAGER_USERNAME = prevUser;
+      if (prevPass === undefined) delete process.env.BOOTSTRAP_MANAGER_PASSWORD;
+      else process.env.BOOTSTRAP_MANAGER_PASSWORD = prevPass;
+    }
+  });
+
+  it('boots Netlify Function cold start on empty Neon DB, exposes /api/health, logs in, and reports 503 when unconfigured', async () => {
+    const freshPool = createStatefulPgPoolHarness();
+    const prevName = process.env.BOOTSTRAP_MANAGER_NAME;
+    const prevUser = process.env.BOOTSTRAP_MANAGER_USERNAME;
+    const prevPass = process.env.BOOTSTRAP_MANAGER_PASSWORD;
+    const prevUrl = process.env.DATABASE_URL;
+    const prevBackend = process.env.DB_BACKEND;
+
+    try {
+      process.env.DB_BACKEND = 'postgres';
+      process.env.DATABASE_URL = 'postgresql://workhub:test@localhost/workhub?sslmode=require';
+      process.env.BOOTSTRAP_MANAGER_NAME = 'WorkHub Admin';
+      process.env.BOOTSTRAP_MANAGER_USERNAME = 'admin.workhub';
+      process.env.BOOTSTRAP_MANAGER_PASSWORD = 'AdminNeonPass!2026';
+
+      setPostgresPoolForTests(freshPool);
+      setStoreDriverForTests(createPostgresDriver());
+      resetNetlifyInitForTests();
+
+      // 1. Cold start via Netlify /api/health initializes all 12 tables and manager
+      const healthRes = (await netlifyHandler(
+        {
+          httpMethod: 'GET',
+          path: '/.netlify/functions/api/health',
+          headers: {},
+          queryStringParameters: {},
+        },
+        {}
+      )) as { statusCode: number; body: string };
+
+      assert.equal(healthRes.statusCode, 200);
+      const healthBody = JSON.parse(healthRes.body);
+      assert.equal(healthBody.status, 'ok');
+      assert.equal(healthBody.activeBackend, 'postgres');
+      assert.equal(healthBody.database.ok, true);
+      assert.equal(healthBody.database.backend, 'postgres');
+      assert.equal(freshPool.tables.users.size, 1);
+
+      // 2. Public manager setup is blocked (403) because env bootstrap already created the manager
+      const blockedRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/auth/setup-manager',
+          headers: { 'content-type': 'application/json', 'x-requested-with': 'WorkHub' },
+          body: JSON.stringify({
+            fullName: 'Intruder',
+            username: 'intruder',
+            password: 'IntruderPass!123',
+          }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(blockedRes.statusCode, 403);
+
+      // 3. Manager logs in with custom username/password -> 200 & valid session cookie
+      const loginRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/auth/login',
+          headers: { 'content-type': 'application/json', 'x-requested-with': 'WorkHub' },
+          body: JSON.stringify({
+            username: 'admin.workhub',
+            password: 'AdminNeonPass!2026',
+          }),
+        },
+        {}
+      )) as { statusCode: number; headers?: Record<string, unknown>; multiValueHeaders?: Record<string, string[]>; body: string };
+      assert.equal(loginRes.statusCode, 200);
+      const loginJson = JSON.parse(loginRes.body);
+      assert.equal(loginJson.user.role, 'MANAGER');
+      assert.ok(loginJson.token);
+
+      // 4. Cold start fails cleanly with 503 JSON when DATABASE_URL is missing (never falls back silently)
+      setPostgresPoolForTests(null);
+      delete process.env.DATABASE_URL;
+      resetNetlifyInitForTests();
+      setStoreDriverForTests(createPostgresDriver());
+
+      const missingDbRes = (await netlifyHandler(
+        {
+          httpMethod: 'GET',
+          path: '/api/health',
+          headers: {},
+          queryStringParameters: {},
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(missingDbRes.statusCode, 503);
+      const missingJson = JSON.parse(missingDbRes.body);
+      assert.equal(missingJson.status, 'degraded');
+      assert.equal(missingJson.activeBackend, 'postgres');
+      assert.equal(missingJson.database.ok, false);
+      assert.equal(missingJson.code, 'DatabaseConfigurationError');
+    } finally {
+      setPostgresPoolForTests(null);
+      resetNetlifyInitForTests();
+      setStoreDriverForTests(null);
+      if (prevName === undefined) delete process.env.BOOTSTRAP_MANAGER_NAME;
+      else process.env.BOOTSTRAP_MANAGER_NAME = prevName;
+      if (prevUser === undefined) delete process.env.BOOTSTRAP_MANAGER_USERNAME;
+      else process.env.BOOTSTRAP_MANAGER_USERNAME = prevUser;
+      if (prevPass === undefined) delete process.env.BOOTSTRAP_MANAGER_PASSWORD;
+      else process.env.BOOTSTRAP_MANAGER_PASSWORD = prevPass;
+      if (prevUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevUrl;
+      if (prevBackend === undefined) delete process.env.DB_BACKEND;
+      else process.env.DB_BACKEND = prevBackend;
+    }
+  });
+});
+
 
