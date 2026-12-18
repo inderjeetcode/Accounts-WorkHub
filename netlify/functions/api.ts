@@ -29,21 +29,60 @@ async function ensureInitialized(): Promise<void> {
   await initPromise;
 }
 
-function normalizeEventPath(event: unknown): unknown {
-  if (!event || typeof event !== 'object') return event;
-  const ev = event as Record<string, unknown>;
-  if (typeof ev.path !== 'string') return event;
-
-  let p = ev.path;
+function normalizeApiPath(rawPath: string): string {
+  let p = rawPath.trim() || '/';
   if (p === '/.netlify/functions/api' || p.startsWith('/.netlify/functions/api/')) {
     p = `/api${p.slice('/.netlify/functions/api'.length)}`;
   } else if (!p.startsWith('/api/') && p !== '/api') {
     p = p.startsWith('/') ? `/api${p}` : `/api/${p}`;
   }
   p = p.replace(/^\/api\/api(\/|$)/, '/api$1');
+  return p;
+}
 
-  if (p === ev.path) return event;
-  return { ...ev, path: p };
+function normalizeEventPath(event: unknown): unknown {
+  if (!event || typeof event !== 'object') return event;
+  const ev = event as Record<string, unknown>;
+
+  let rawUrlPathname: string | undefined;
+  if (typeof ev.rawUrl === 'string' && ev.rawUrl.trim()) {
+    try {
+      rawUrlPathname = new URL(ev.rawUrl).pathname;
+    } catch {
+      rawUrlPathname = undefined;
+    }
+  }
+
+  const pickBest = (candidate: unknown): string | undefined => {
+    if (typeof candidate !== 'string' || !candidate.trim()) {
+      return rawUrlPathname ? normalizeApiPath(rawUrlPathname) : undefined;
+    }
+    const normalized = normalizeApiPath(candidate);
+    if (normalized === '/api' && rawUrlPathname) {
+      const fromUrl = normalizeApiPath(rawUrlPathname);
+      if (fromUrl !== '/api') return fromUrl;
+    }
+    return normalized;
+  };
+
+  const nextPath = pickBest(ev.path);
+  const nextRawPath = typeof ev.rawPath === 'string' ? pickBest(ev.rawPath) : undefined;
+  const nextRequestPath = typeof ev.requestPath === 'string' ? pickBest(ev.requestPath) : undefined;
+
+  if (
+    (nextPath === undefined || nextPath === ev.path) &&
+    (nextRawPath === undefined || nextRawPath === ev.rawPath) &&
+    (nextRequestPath === undefined || nextRequestPath === ev.requestPath)
+  ) {
+    return event;
+  }
+
+  return {
+    ...ev,
+    ...(nextPath !== undefined ? { path: nextPath } : {}),
+    ...(nextRawPath !== undefined ? { rawPath: nextRawPath } : {}),
+    ...(nextRequestPath !== undefined ? { requestPath: nextRequestPath } : {}),
+  };
 }
 
 function getHeaderCaseInsensitive(

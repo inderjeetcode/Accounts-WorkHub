@@ -39,12 +39,22 @@ import {
   spawnOccurrenceForRule,
 } from './recurrence.ts';
 import {
+  BackupValidationError,
+  MAX_BACKUP_FILE_BYTES,
+  buildBackupDocument,
+  executeWorkspaceRestore,
+  previewWorkspaceBackup,
+  recordExportHistoryEntry,
+} from './backup.ts';
+import {
   type DatabaseState,
   checkDatabaseHealth,
   ensureWorkspaceDefaults,
   getActiveStoreInfo,
   getSettingsRecord,
   getUserSecretById,
+  getWorkspaceSafetyBackup,
+  listWorkspaceBackupHistory,
   listWorkspaceNotifications,
   listWorkspaceUsers,
   mutateDb,
@@ -53,6 +63,7 @@ import {
 } from './store.ts';
 import type {
   RecurringRule,
+  RestoreMode,
   TaskFrequency,
   TaskItem,
   TaskPriority,
@@ -239,7 +250,15 @@ export function createApp(): Express {
     next();
   });
 
-  app.use(express.json({ limit: '1mb' }));
+  const standardJsonParser = express.json({ limit: '1mb' });
+  const backupJsonParser = express.json({ limit: '12mb' });
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/backup/')) {
+      backupJsonParser(req, res, next);
+      return;
+    }
+    standardJsonParser(req, res, next);
+  });
   app.use(cookieParser());
   app.use('/api', verifyCsrfForCookieMutations);
 
@@ -1818,43 +1837,125 @@ export function createApp(): Express {
   }));
 
   // Manager-only full workspace JSON backup export (excludes userSecrets password hashes)
-  app.get('/api/backup/export', requireAuth, requireManager, asyncHandler(async (_req, res) => {
+  app.get('/api/backup/export', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
     const db = await readDb();
     const storeInfo = getActiveStoreInfo();
     const today = getTodayInTimezone(db.settings.timezone || DEFAULT_TIMEZONE);
-    const backup = {
-      exportedAt: new Date().toISOString(),
-      projectId: storeInfo.projectId,
-      databaseId: storeInfo.databaseId,
-      workspaceId: storeInfo.workspaceId,
-      counts: {
-        users: db.users.length,
-        departments: db.departments.length,
-        categories: db.categories.length,
-        recurringRules: db.recurringRules.length,
-        tasks: db.tasks.length,
-        taskInstances: db.taskInstances.length,
-        taskComments: db.taskComments.length,
-        activityLogs: db.activityLogs.length,
-        notifications: db.notifications.length,
-      },
-      data: {
-        settings: db.settings,
-        departments: db.departments,
-        categories: db.categories,
-        users: db.users,
-        recurringRules: db.recurringRules,
-        tasks: db.tasks,
-        taskInstances: db.taskInstances,
-        taskComments: db.taskComments,
-        activityLogs: db.activityLogs,
-        notifications: db.notifications,
-      },
-    };
+    const filename = `workhub-backup-${today}.json`;
+    const backup = buildBackupDocument(db, storeInfo);
     const json = JSON.stringify(backup, null, 2);
+
+    try {
+      await recordExportHistoryEntry({
+        actingUser: req.user!,
+        filename,
+        counts: backup.counts as NonNullable<typeof backup.counts> & {
+          users: number;
+          departments: number;
+          categories: number;
+          recurringRules: number;
+          tasks: number;
+          taskInstances: number;
+          taskComments: number;
+          activityLogs: number;
+          notifications: number;
+        },
+        exportedAt: backup.exportedAt,
+      });
+    } catch (historyErr) {
+      console.warn('[WorkHub Backup] Could not record export history entry:', historyErr);
+    }
+
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="workhub-backup-${today}.json"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(json);
+  }));
+
+  // Manager-only backup & restore history
+  app.get('/api/backup/history', requireAuth, requireManager, asyncHandler(async (_req, res) => {
+    const { history, safetyBackups } = await listWorkspaceBackupHistory(50);
+    const lastBackupEntry = history.find(
+      (h) => h.status === 'SUCCESS' && (h.operationType === 'EXPORT' || h.operationType === 'SAFETY_BACKUP')
+    );
+    const lastRestoreEntry = history.find(
+      (h) =>
+        h.status === 'SUCCESS' &&
+        (h.operationType === 'RESTORE_MERGE' || h.operationType === 'RESTORE_REPLACE')
+    );
+    res.json({
+      history,
+      lastBackupDate: lastBackupEntry ? lastBackupEntry.backupDate || lastBackupEntry.createdAt : null,
+      lastRestoreDate: lastRestoreEntry ? lastRestoreEntry.restoreDate || lastRestoreEntry.createdAt : null,
+      safetyBackups,
+    });
+  }));
+
+  // Manager-only download of a stored safety backup snapshot
+  app.get('/api/backup/safety/:safetyBackupId', requireAuth, requireManager, asyncHandler(async (req, res) => {
+    const safetyBackupId = String(req.params.safetyBackupId || '').trim();
+    if (!safetyBackupId) {
+      res.status(400).json({ error: 'Invalid safety backup ID.' });
+      return;
+    }
+    const found = await getWorkspaceSafetyBackup(safetyBackupId);
+    if (!found) {
+      res.status(404).json({ error: 'Safety backup snapshot not found or expired from bounded retention.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="workhub-safety-${safetyBackupId}.json"`);
+    res.send(found.payloadJson);
+  }));
+
+  // Manager-only read-only backup validation & preview
+  app.post('/api/backup/preview', requireAuth, requireManager, asyncHandler(async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !('backup' in body)) {
+      res.status(400).json({ error: 'Request must include a "backup" payload.' });
+      return;
+    }
+    const { filename, backup, byteSize } = body as {
+      filename?: string;
+      backup: unknown;
+      byteSize?: number;
+    };
+    const currentDb = await readDb();
+    const storeInfo = getActiveStoreInfo();
+    const preview = previewWorkspaceBackup(backup, currentDb, storeInfo.workspaceId, {
+      filename,
+      byteSize: typeof byteSize === 'number' ? byteSize : undefined,
+    });
+    res.json(preview);
+  }));
+
+  // Manager-only transactional workspace restore (Merge or Replace with automatic pre-restore safety backup)
+  app.post('/api/backup/restore', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !('backup' in body)) {
+      res.status(400).json({ error: 'Request must include a "backup" payload and restore mode.' });
+      return;
+    }
+    const { filename, backup, byteSize, mode, confirm, confirmReplace } = body as {
+      filename?: string;
+      backup: unknown;
+      byteSize?: number;
+      mode: RestoreMode;
+      confirm?: boolean;
+      confirmReplace?: boolean;
+    };
+
+    const result = await executeWorkspaceRestore({
+      rawPayload: backup,
+      mode,
+      confirm: Boolean(confirm),
+      confirmReplace: Boolean(confirmReplace),
+      filename,
+      byteSize: typeof byteSize === 'number' ? byteSize : undefined,
+      actingUser: req.user!,
+      actingSessionId: req.sessionId,
+    });
+
+    res.json(result);
   }));
 
   app.get('/api/activity-logs', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
@@ -1874,13 +1975,42 @@ export function createApp(): Express {
     res.json({ logs, total: allLogs.length, hasMore: offsetNum + limitNum < allLogs.length });
   }));
 
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
+  app.use('/api', (req, res) => {
+    const targetPath = (req.originalUrl || req.url || req.path).split('?')[0];
+    res.status(404).json({
+      error: `API route not found: ${req.method} ${targetPath}.`,
+      code: 'ApiRouteNotFound',
+      method: req.method,
+      path: targetPath,
+    });
   });
 
   app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof BackupValidationError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.name });
+      return;
+    }
+    const bodyErr = err as { type?: string; status?: number } | null;
+    if (bodyErr && bodyErr.type === 'entity.too.large') {
+      res.status(413).json({
+        error: `Uploaded payload exceeds the maximum allowed ${Math.round(MAX_BACKUP_FILE_BYTES / (1024 * 1024))} MB limit.`,
+        code: 'PayloadTooLargeError',
+      });
+      return;
+    }
+    if (bodyErr && bodyErr.type === 'entity.parse.failed') {
+      res.status(400).json({
+        error: 'Malformed or corrupted JSON payload.',
+        code: 'MalformedJsonError',
+      });
+      return;
+    }
     if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
-      console.error('[WorkHub API] Database error:', err.message);
+      if (err instanceof DatabaseConfigurationError) {
+        console.warn('[WorkHub API] Database configuration required:', err.message);
+      } else {
+        console.error('[WorkHub API] Database error:', err.message);
+      }
       const isHealth = req.path === '/health' || req.path === '/api/health';
       res.status(503).json({
         ...(isHealth

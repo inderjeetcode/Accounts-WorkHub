@@ -1,9 +1,11 @@
 import type {
   ActivityLog,
   AppNotification,
+  BackupHistoryRecord,
   Category,
   Department,
   RecurringRule,
+  SafetyBackupSummary,
   TaskComment,
   TaskInstance,
   TaskItem,
@@ -193,6 +195,16 @@ export interface StoreBatchOp {
 
 export type FirestoreBatchOp = StoreBatchOp;
 
+export interface TransactionalMutationOptions {
+  allowReplaceActivityLogs?: boolean;
+  clearNonPreservedSessions?: boolean;
+  preserveSessionId?: string;
+}
+
+export interface SafetyBackupStorageEntry extends SafetyBackupSummary {
+  payloadJson: string;
+}
+
 export interface WorkHubStoreDriver {
   readonly mode: 'firebase-admin' | 'postgres' | 'test-memory';
   readonly projectId: string;
@@ -203,8 +215,23 @@ export interface WorkHubStoreDriver {
   deleteDocument?(collection: CollectionName | 'sessions', id: string): Promise<void>;
   runTransactionalStateMutation<T>(
     workspaceId: string,
-    fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>
+    fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>,
+    options?: TransactionalMutationOptions
   ): Promise<T>;
+  listBackupHistory?(
+    workspaceId: string,
+    limit?: number
+  ): Promise<{ history: BackupHistoryRecord[]; safetyBackups: SafetyBackupSummary[] }>;
+  recordBackupHistory?(workspaceId: string, record: BackupHistoryRecord): Promise<void>;
+  saveSafetyBackup?(
+    workspaceId: string,
+    entry: SafetyBackupStorageEntry,
+    maxKeep?: number
+  ): Promise<SafetyBackupSummary>;
+  getSafetyBackup?(
+    workspaceId: string,
+    safetyBackupId: string
+  ): Promise<{ summary: SafetyBackupSummary; payloadJson: string } | null>;
   ping(workspaceId: string): Promise<void>;
 }
 
@@ -289,11 +316,13 @@ export function computeDiffOps(
   before: DatabaseState,
   after: DatabaseState,
   workspaceId: string,
-  forceDefaultsSeed: boolean
+  forceDefaultsSeed: boolean,
+  options?: Pick<TransactionalMutationOptions, 'allowReplaceActivityLogs'>
 ): StoreBatchOp[] {
   const beforeMaps = stateToDocMaps(before, workspaceId);
   const afterMaps = stateToDocMaps(after, workspaceId);
   const ops: StoreBatchOp[] = [];
+  const allowReplaceActivityLogs = Boolean(options?.allowReplaceActivityLogs);
 
   for (const col of ALL_COLLECTIONS) {
     const prev = beforeMaps[col];
@@ -312,8 +341,8 @@ export function computeDiffOps(
       }
     }
 
-    // activityLogs and settings must never be wiped automatically on diff
-    if (col !== 'activityLogs' && col !== 'settings') {
+    // settings is never wiped on diff; activityLogs is only replaced during explicit REPLACE restore
+    if (col !== 'settings' && (col !== 'activityLogs' || allowReplaceActivityLogs)) {
       for (const id of prev.keys()) {
         if (!next.has(id)) {
           ops.push({ type: 'delete', collection: col, id });

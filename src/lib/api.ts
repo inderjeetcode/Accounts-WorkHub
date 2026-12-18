@@ -1,6 +1,9 @@
 import type {
   ActivityLog,
   AppNotification,
+  BackupHistorySummaryResponse,
+  BackupPreviewResponse,
+  BackupRestoreResponse,
   Category,
   DashboardKPIs,
   Department,
@@ -8,6 +11,7 @@ import type {
   HeatmapDay,
   PerformanceChartPoint,
   RecurringRule,
+  RestoreMode,
   TaskComment,
   TaskPriority,
   TaskStatus,
@@ -550,6 +554,57 @@ export const api = {
     const disp = res.headers.get('content-disposition') || '';
     const match = disp.match(/filename="([^"]+)"/);
     const filename = match?.[1] || 'workhub-backup.json';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  getBackupHistory: () => request<BackupHistorySummaryResponse>('/api/backup/history'),
+
+  previewBackup: (payload: { filename: string; backup: unknown; byteSize: number }) =>
+    request<BackupPreviewResponse>('/api/backup/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  restoreBackup: (payload: {
+    filename: string;
+    backup: unknown;
+    byteSize: number;
+    mode: RestoreMode;
+    confirm: boolean;
+    confirmReplace?: boolean;
+  }) =>
+    request<BackupRestoreResponse>('/api/backup/restore', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  downloadSafetyBackup: async (safetyBackupId: string) => {
+    const headers = new Headers();
+    if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+    const res = await fetch(buildApiUrl(`/api/backup/safety/${encodeURIComponent(safetyBackupId)}`), {
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      if (res.status === 401) unauthorizedHandler?.();
+      let msg = 'Failed to download safety backup.';
+      if ((res.headers.get('content-type') || '').includes('application/json')) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        if (err?.error) msg = err.error;
+      }
+      throw new ApiError(msg, res.status);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('content-disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || `workhub-safety-${safetyBackupId}.json`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

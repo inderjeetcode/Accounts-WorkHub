@@ -220,3 +220,124 @@ export interface HeatmapDay {
   totalCount: number;
   intensity: 0 | 1 | 2 | 3 | 4;
 }
+
+export type RestoreMode = 'MERGE' | 'REPLACE';
+
+export type BackupOperationType = 'EXPORT' | 'SAFETY_BACKUP' | 'RESTORE_MERGE' | 'RESTORE_REPLACE';
+
+export type BackupStatus = 'SUCCESS' | 'FAILED' | 'ABORTED';
+
+export interface BackupCounts {
+  users: number;
+  departments: number;
+  categories: number;
+  recurringRules: number;
+  tasks: number;
+  taskInstances: number;
+  taskComments: number;
+  activityLogs: number;
+  notifications: number;
+}
+
+export interface BackupPayloadData {
+  settings: WorkspaceSettings;
+  departments: Department[];
+  categories: Category[];
+  users: UserProfile[];
+  recurringRules: RecurringRule[];
+  tasks: TaskItem[];
+  taskInstances: TaskInstance[];
+  taskComments: TaskComment[];
+  activityLogs: ActivityLog[];
+  notifications: AppNotification[];
+}
+
+export interface WorkHubBackupDocument {
+  backupVersion?: string;
+  schemaVersion?: number;
+  exportedAt: string;
+  projectId?: string;
+  databaseId?: string;
+  workspaceId?: string;
+  counts?: Partial<BackupCounts>;
+  data: BackupPayloadData;
+}
+
+export interface BackupPreviewResponse {
+  valid: boolean;
+  filename: string;
+  backupVersion: string;
+  schemaVersion: number;
+  backupCreatedAt: string;
+  sourceWorkspaceId: string;
+  targetWorkspaceId: string;
+  totalRecords: number;
+  counts: BackupCounts;
+  mergeEstimate: {
+    toImport: BackupCounts;
+    toSkip: BackupCounts;
+    totalToImport: number;
+    totalToSkip: number;
+  };
+  warnings: string[];
+  conflicts: string[];
+  canMerge: boolean;
+  canReplace: boolean;
+}
+
+export interface SafetyBackupSummary {
+  safetyBackupId: string;
+  createdBy: string;
+  createdByName: string;
+  reason: string;
+  counts: BackupCounts;
+  byteSize: number;
+  createdAt: string;
+}
+
+export interface BackupHistoryRecord {
+  historyId: string;
+  operationType: BackupOperationType;
+  restoreMode?: RestoreMode | null;
+  filename: string;
+  backupVersion?: string | null;
+  backupDate?: string | null;
+  restoreDate?: string | null;
+  managerUserId: string;
+  managerName: string;
+  importedCount: number;
+  skippedCount: number;
+  status: BackupStatus;
+  safetyBackupId?: string | null;
+  summary: string;
+  createdAt: string;
+  hasSafetySnapshot?: boolean;
+}
+
+export interface BackupHistorySummaryResponse {
+  history: BackupHistoryRecord[];
+  lastBackupDate: string | null;
+  lastRestoreDate: string | null;
+  safetyBackups: SafetyBackupSummary[];
+}
+
+export interface BackupRestoreResponse {
+  success: boolean;
+  mode: RestoreMode;
+  filename: string;
+  backupVersion: string;
+  sourceWorkspaceId: string;
+  targetWorkspaceId: string;
+  importedCount: number;
+  skippedCount: number;
+  importedByTable: BackupCounts;
+  skippedByTable: BackupCounts;
+  safetyBackup: SafetyBackupSummary;
+  warnings: string[];
+  restoredAt: string;
+  verification: {
+    verified: boolean;
+    totalRecordsAfterRestore: number;
+  };
+}
+

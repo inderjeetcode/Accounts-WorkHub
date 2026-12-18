@@ -121,6 +121,12 @@ export const LoginScreen: React.FC = () => {
               <div className="mb-5 px-4 py-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-sm text-red-700 dark:text-red-300 space-y-2">
                 <div className="font-semibold">Database Connection Unavailable</div>
                 <div className="text-xs leading-relaxed">{dbError}</div>
+                {dbError.includes('DATABASE_URL') && (
+                  <div className="text-[11px] leading-relaxed opacity-90">
+                    Set <code className="font-mono font-semibold">DATABASE_URL</code> (and{' '}
+                    <code className="font-mono font-semibold">DB_BACKEND=postgres</code>) in server environment variables (for example, Netlify site settings or local <code className="font-mono">.env</code>) and retry.
+                  </div>
+                )}
                 <button
                   type="button"
                   disabled={retryingConnection}

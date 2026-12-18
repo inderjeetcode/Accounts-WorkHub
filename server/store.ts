@@ -1,7 +1,9 @@
 import type {
   AppNotification,
+  BackupHistoryRecord,
   Category,
   Department,
+  SafetyBackupSummary,
   UserProfile,
   UserSecret,
   WorkspaceSettings,
@@ -18,9 +20,11 @@ import {
   type DatabaseState,
   type FirestoreBatchOp,
   type FirestoreStoreDriver,
+  type SafetyBackupStorageEntry,
   type SessionRecord,
   type StoreBatchOp,
   type StoredDoc,
+  type TransactionalMutationOptions,
   type WorkHubStoreDriver,
   buildStateFromCollections,
   computeDiffOps,
@@ -92,6 +96,8 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
     settings: new Map(),
   };
   const sessions = new Map<string, Record<string, unknown>>();
+  const safetyBackups = new Map<string, SafetyBackupStorageEntry & { workspaceId: string }>();
+  const backupHistory: Array<BackupHistoryRecord & { workspaceId: string }> = [];
 
   const getMapFor = (collection: CollectionName | 'sessions') =>
     collection === 'sessions' ? sessions : store[collection];
@@ -138,7 +144,8 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
     },
     async runTransactionalStateMutation<T>(
       workspaceId: string,
-      fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>
+      fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>,
+      txOptions?: TransactionalMutationOptions
     ): Promise<T> {
       let result!: T;
       const run = txLock.then(async () => {
@@ -150,7 +157,17 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
         const beforeSnapshot = JSON.parse(JSON.stringify(baseState)) as DatabaseState;
         const out = await fn(baseState);
         result = out.result;
-        const ops = computeDiffOps(beforeSnapshot, out.nextState, workspaceId, initializedDefaults);
+        const ops = computeDiffOps(beforeSnapshot, out.nextState, workspaceId, initializedDefaults, {
+          allowReplaceActivityLogs: txOptions?.allowReplaceActivityLogs,
+        });
+
+        if (txOptions?.clearNonPreservedSessions) {
+          for (const [sid, sData] of sessions.entries()) {
+            if (sData.workspaceId === workspaceId && sid !== txOptions.preserveSessionId) {
+              sessions.delete(sid);
+            }
+          }
+        }
 
         // Stage writes first so thrown errors abort atomically before mutating store
         for (const op of ops) {
@@ -164,6 +181,58 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
       txLock = run.catch(() => {});
       await run;
       return result;
+    },
+    async listBackupHistory(
+      workspaceId: string,
+      limit = 50
+    ): Promise<{ history: BackupHistoryRecord[]; safetyBackups: SafetyBackupSummary[] }> {
+      const wsSafety = Array.from(safetyBackups.values())
+        .filter((s) => s.workspaceId === workspaceId)
+        .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1))
+        .slice(0, 20)
+        .map(({ workspaceId: _ws, payloadJson: _pj, ...summary }) => ({ ...summary }));
+      const availableIds = new Set(wsSafety.map((s) => s.safetyBackupId));
+      const wsHistory = backupHistory
+        .filter((h) => h.workspaceId === workspaceId)
+        .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1))
+        .slice(0, Math.min(200, Math.max(1, limit)))
+        .map(({ workspaceId: _ws, ...rec }) => ({
+          ...rec,
+          hasSafetySnapshot: Boolean(rec.safetyBackupId && availableIds.has(rec.safetyBackupId)),
+        }));
+      return { history: wsHistory, safetyBackups: wsSafety };
+    },
+    async recordBackupHistory(workspaceId: string, record: BackupHistoryRecord): Promise<void> {
+      backupHistory.push({ ...(JSON.parse(JSON.stringify(record)) as BackupHistoryRecord), workspaceId });
+    },
+    async saveSafetyBackup(
+      workspaceId: string,
+      entry: SafetyBackupStorageEntry,
+      maxKeep = 3
+    ): Promise<SafetyBackupSummary> {
+      const stored: SafetyBackupStorageEntry & { workspaceId: string } = {
+        ...(JSON.parse(JSON.stringify(entry)) as SafetyBackupStorageEntry),
+        workspaceId,
+      };
+      safetyBackups.set(entry.safetyBackupId, stored);
+      const keepCount = Math.max(1, Math.min(10, Math.floor(maxKeep)));
+      const wsEntries = Array.from(safetyBackups.values())
+        .filter((s) => s.workspaceId === workspaceId)
+        .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+      for (const stale of wsEntries.slice(keepCount)) {
+        safetyBackups.delete(stale.safetyBackupId);
+      }
+      const { workspaceId: _ws, payloadJson: _pj, ...summary } = stored;
+      return summary;
+    },
+    async getSafetyBackup(
+      workspaceId: string,
+      safetyBackupId: string
+    ): Promise<{ summary: SafetyBackupSummary; payloadJson: string } | null> {
+      const found = safetyBackups.get(safetyBackupId);
+      if (!found || found.workspaceId !== workspaceId) return null;
+      const { workspaceId: _ws, payloadJson, ...summary } = found;
+      return { summary: { ...summary }, payloadJson };
     },
     async ping(): Promise<void> {
       // No-op healthy in test memory driver
@@ -229,13 +298,18 @@ export async function readDb(workspaceId = activeWorkspaceId): Promise<DatabaseS
 
 export async function mutateDb<T>(
   mutator: (db: DatabaseState) => T | Promise<T>,
-  workspaceId = activeWorkspaceId
+  workspaceId = activeWorkspaceId,
+  options?: TransactionalMutationOptions
 ): Promise<T> {
   return runDbOp('mutateDb', async () => {
-    return activeDriver.runTransactionalStateMutation(workspaceId, async (db) => {
-      const result = await mutator(db);
-      return { nextState: db, result };
-    });
+    return activeDriver.runTransactionalStateMutation(
+      workspaceId,
+      async (db) => {
+        const result = await mutator(db);
+        return { nextState: db, result };
+      },
+      options
+    );
   });
 }
 
@@ -388,3 +462,52 @@ export async function getUserRecordById(
     return stripWorkspaceField(raw) as unknown as UserProfile;
   });
 }
+
+export async function listWorkspaceBackupHistory(
+  limit = 50,
+  workspaceId = activeWorkspaceId
+): Promise<{ history: BackupHistoryRecord[]; safetyBackups: SafetyBackupSummary[] }> {
+  return runDbOp('listBackupHistory', async () => {
+    if (!activeDriver.listBackupHistory) {
+      return { history: [], safetyBackups: [] };
+    }
+    return activeDriver.listBackupHistory(workspaceId, limit);
+  });
+}
+
+export async function recordWorkspaceBackupHistory(
+  record: BackupHistoryRecord,
+  workspaceId = activeWorkspaceId
+): Promise<void> {
+  await runDbOp('recordBackupHistory', async () => {
+    if (activeDriver.recordBackupHistory) {
+      await activeDriver.recordBackupHistory(workspaceId, record);
+    }
+  });
+}
+
+export async function saveWorkspaceSafetyBackup(
+  entry: SafetyBackupStorageEntry,
+  maxKeep = 3,
+  workspaceId = activeWorkspaceId
+): Promise<SafetyBackupSummary> {
+  return runDbOp('saveSafetyBackup', async () => {
+    if (!activeDriver.saveSafetyBackup) {
+      throw new DatabaseUnavailableError('Active database driver does not support safety backup storage.');
+    }
+    return activeDriver.saveSafetyBackup(workspaceId, entry, maxKeep);
+  });
+}
+
+export async function getWorkspaceSafetyBackup(
+  safetyBackupId: string,
+  workspaceId = activeWorkspaceId
+): Promise<{ summary: SafetyBackupSummary; payloadJson: string } | null> {
+  return runDbOp('getSafetyBackup', async () => {
+    if (!activeDriver.getSafetyBackup) {
+      return null;
+    }
+    return activeDriver.getSafetyBackup(workspaceId, safetyBackupId);
+  });
+}
+

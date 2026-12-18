@@ -3,12 +3,22 @@ import path from 'node:path';
 import { Pool, types } from '@neondatabase/serverless';
 import { DatabaseConfigurationError, DatabaseUnavailableError } from './errors.ts';
 import { SCHEMA_SQL } from './schemaSql.ts';
+import type {
+  BackupCounts,
+  BackupHistoryRecord,
+  BackupOperationType,
+  BackupStatus,
+  RestoreMode,
+  SafetyBackupSummary,
+} from '../src/types/workhub.ts';
 import {
   ALL_COLLECTIONS,
   type CollectionName,
   type DatabaseState,
+  type SafetyBackupStorageEntry,
   type StoreBatchOp,
   type StoredDoc,
+  type TransactionalMutationOptions,
   type WorkHubStoreDriver,
   buildStateFromCollections,
   computeDiffOps,
@@ -325,7 +335,9 @@ export async function ensureFreshPostgresSchema(
          to_regclass('public.task_instances') AS task_instances_tbl,
          to_regclass('public.task_comments') AS task_comments_tbl,
          to_regclass('public.activity_logs') AS activity_logs_tbl,
-         to_regclass('public.notifications') AS notifications_tbl`
+         to_regclass('public.notifications') AS notifications_tbl,
+         to_regclass('public.safety_backups') AS safety_backups_tbl,
+         to_regclass('public.backup_history') AS backup_history_tbl`
     );
     const tblRow = tblRes.rows[0] ?? {};
     const requiredKeys = [
@@ -341,6 +353,8 @@ export async function ensureFreshPostgresSchema(
       'task_comments_tbl',
       'activity_logs_tbl',
       'notifications_tbl',
+      'safety_backups_tbl',
+      'backup_history_tbl',
     ];
     const hasAllCoreTables = requiredKeys.every((k) => Boolean(tblRow[k]));
     if (hasAllCoreTables) {
@@ -1053,6 +1067,67 @@ function sortOpsForPostgres(ops: StoreBatchOp[]): StoreBatchOp[] {
   return [...deletes, ...sets];
 }
 
+const BACKUP_TABLES_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS safety_backups (
+    safety_backup_id VARCHAR(128) PRIMARY KEY,
+    workspace_id     VARCHAR(128) NOT NULL REFERENCES settings(workspace_id) ON DELETE RESTRICT,
+    created_by       VARCHAR(128) NOT NULL,
+    created_by_name  VARCHAR(120) NOT NULL,
+    reason           VARCHAR(64)  NOT NULL DEFAULT 'PRE_RESTORE',
+    counts           JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    payload_json     JSONB        NOT NULL,
+    byte_size        INTEGER      NOT NULL CHECK (byte_size >= 0),
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_safety_backups_ws_created ON safety_backups (workspace_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS backup_history (
+    history_id       VARCHAR(128) PRIMARY KEY,
+    workspace_id     VARCHAR(128) NOT NULL REFERENCES settings(workspace_id) ON DELETE RESTRICT,
+    operation_type   VARCHAR(24)  NOT NULL CHECK (operation_type IN ('EXPORT', 'SAFETY_BACKUP', 'RESTORE_MERGE', 'RESTORE_REPLACE')),
+    restore_mode     VARCHAR(16)  CHECK (restore_mode IN ('MERGE', 'REPLACE')),
+    filename         VARCHAR(255) NOT NULL,
+    backup_version   VARCHAR(32),
+    backup_date      TIMESTAMPTZ,
+    restore_date     TIMESTAMPTZ,
+    manager_user_id  VARCHAR(128) NOT NULL,
+    manager_name     VARCHAR(120) NOT NULL,
+    imported_count   INTEGER      NOT NULL DEFAULT 0 CHECK (imported_count >= 0),
+    skipped_count    INTEGER      NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
+    status           VARCHAR(24)  NOT NULL CHECK (status IN ('SUCCESS', 'FAILED', 'ABORTED')),
+    safety_backup_id VARCHAR(128),
+    summary          TEXT         NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_backup_history_ws_created ON backup_history (workspace_id, created_at DESC)`,
+];
+
+async function ensureBackupTablesExist(q: PgQueryable): Promise<void> {
+  const regRes = await q.query<{ safety_tbl?: string | null; history_tbl?: string | null }>(
+    `SELECT to_regclass('public.safety_backups') AS safety_tbl,
+            to_regclass('public.backup_history') AS history_tbl`
+  );
+  const row = regRes.rows[0] ?? {};
+  if (row.safety_tbl && row.history_tbl) return;
+  for (const stmt of BACKUP_TABLES_STATEMENTS) {
+    await q.query(stmt);
+  }
+}
+
+function normalizeCountsJson(raw: unknown): BackupCounts {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    users: Number(src.users ?? 0),
+    departments: Number(src.departments ?? 0),
+    categories: Number(src.categories ?? 0),
+    recurringRules: Number(src.recurringRules ?? 0),
+    tasks: Number(src.tasks ?? 0),
+    taskInstances: Number(src.taskInstances ?? 0),
+    taskComments: Number(src.taskComments ?? 0),
+    activityLogs: Number(src.activityLogs ?? 0),
+    notifications: Number(src.notifications ?? 0),
+  };
+}
+
 export function createPostgresDriver(options?: {
   pool?: PgPoolLike;
   databaseName?: string;
@@ -1131,7 +1206,8 @@ export function createPostgresDriver(options?: {
     },
     async runTransactionalStateMutation<T>(
       workspaceId: string,
-      fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>
+      fn: (current: DatabaseState) => Promise<{ nextState: DatabaseState; result: T }>,
+      txOptions?: TransactionalMutationOptions
     ): Promise<T> {
       let client: PgPoolClient | null = null;
       try {
@@ -1148,8 +1224,21 @@ export function createPostgresDriver(options?: {
         const beforeSnapshot = JSON.parse(JSON.stringify(baseState)) as DatabaseState;
         const { nextState, result } = await fn(baseState);
         const ops = sortOpsForPostgres(
-          computeDiffOps(beforeSnapshot, nextState, workspaceId, initializedDefaults)
+          computeDiffOps(beforeSnapshot, nextState, workspaceId, initializedDefaults, {
+            allowReplaceActivityLogs: txOptions?.allowReplaceActivityLogs,
+          })
         );
+
+        if (txOptions?.clearNonPreservedSessions) {
+          if (txOptions.preserveSessionId) {
+            await client.query(
+              'DELETE FROM sessions WHERE workspace_id = $1 AND session_id <> $2',
+              [workspaceId, txOptions.preserveSessionId]
+            );
+          } else {
+            await client.query('DELETE FROM sessions WHERE workspace_id = $1', [workspaceId]);
+          }
+        }
 
         for (const op of ops) {
           if (op.type === 'set' && op.data) {
@@ -1174,6 +1263,209 @@ export function createPostgresDriver(options?: {
         if (client) {
           client.release();
         }
+      }
+    },
+    async listBackupHistory(
+      workspaceId: string,
+      limit = 50
+    ): Promise<{ history: BackupHistoryRecord[]; safetyBackups: SafetyBackupSummary[] }> {
+      try {
+        const pool = getPool();
+        await ensureBackupTablesExist(pool);
+        const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
+        const safetyRes = await pool.query<Record<string, unknown>>(
+          `SELECT safety_backup_id, created_by, created_by_name, reason, counts, byte_size, created_at
+           FROM safety_backups
+           WHERE workspace_id = $1
+           ORDER BY created_at DESC
+           LIMIT 20`,
+          [workspaceId]
+        );
+        const safetyBackups: SafetyBackupSummary[] = safetyRes.rows.map((r) => ({
+          safetyBackupId: String(r.safety_backup_id),
+          createdBy: String(r.created_by),
+          createdByName: String(r.created_by_name),
+          reason: String(r.reason),
+          counts: normalizeCountsJson(r.counts),
+          byteSize: Number(r.byte_size ?? 0),
+          createdAt: toIsoString(r.created_at),
+        }));
+        const availableSafetyIds = new Set(safetyBackups.map((s) => s.safetyBackupId));
+
+        const historyRes = await pool.query<Record<string, unknown>>(
+          `SELECT history_id, operation_type, restore_mode, filename, backup_version, backup_date, restore_date,
+                  manager_user_id, manager_name, imported_count, skipped_count, status, safety_backup_id, summary, created_at
+           FROM backup_history
+           WHERE workspace_id = $1
+           ORDER BY created_at DESC
+           LIMIT $2`,
+          [workspaceId, safeLimit]
+        );
+        const history: BackupHistoryRecord[] = historyRes.rows.map((r) => {
+          const sbId = r.safety_backup_id ? String(r.safety_backup_id) : null;
+          return {
+            historyId: String(r.history_id),
+            operationType: String(r.operation_type) as BackupOperationType,
+            restoreMode: r.restore_mode ? (String(r.restore_mode) as RestoreMode) : null,
+            filename: String(r.filename),
+            backupVersion: r.backup_version ? String(r.backup_version) : null,
+            backupDate: r.backup_date ? toIsoString(r.backup_date) : null,
+            restoreDate: r.restore_date ? toIsoString(r.restore_date) : null,
+            managerUserId: String(r.manager_user_id),
+            managerName: String(r.manager_name),
+            importedCount: Number(r.imported_count ?? 0),
+            skippedCount: Number(r.skipped_count ?? 0),
+            status: String(r.status) as BackupStatus,
+            safetyBackupId: sbId,
+            summary: String(r.summary ?? ''),
+            createdAt: toIsoString(r.created_at),
+            hasSafetySnapshot: Boolean(sbId && availableSafetyIds.has(sbId)),
+          };
+        });
+        return { history, safetyBackups };
+      } catch (err) {
+        if (err instanceof DatabaseConfigurationError) throw err;
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL listBackupHistory failed: ${msg}`, err);
+      }
+    },
+    async recordBackupHistory(workspaceId: string, record: BackupHistoryRecord): Promise<void> {
+      try {
+        const pool = getPool();
+        await ensureBackupTablesExist(pool);
+        await pool.query(
+          `INSERT INTO backup_history (
+             history_id, workspace_id, operation_type, restore_mode, filename, backup_version,
+             backup_date, restore_date, manager_user_id, manager_name, imported_count, skipped_count,
+             status, safety_backup_id, summary, created_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+          [
+            record.historyId,
+            workspaceId,
+            record.operationType,
+            record.restoreMode ?? null,
+            record.filename,
+            record.backupVersion ?? null,
+            record.backupDate ?? null,
+            record.restoreDate ?? null,
+            record.managerUserId,
+            record.managerName,
+            record.importedCount,
+            record.skippedCount,
+            record.status,
+            record.safetyBackupId ?? null,
+            record.summary,
+            record.createdAt,
+          ]
+        );
+      } catch (err) {
+        if (err instanceof DatabaseConfigurationError) throw err;
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL recordBackupHistory failed: ${msg}`, err);
+      }
+    },
+    async saveSafetyBackup(
+      workspaceId: string,
+      entry: SafetyBackupStorageEntry,
+      maxKeep = 3
+    ): Promise<SafetyBackupSummary> {
+      let client: PgPoolClient | null = null;
+      try {
+        client = await getPool().connect();
+        await ensureBackupTablesExist(client);
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${workspaceId}_safety`]);
+
+        await client.query(
+          `INSERT INTO safety_backups (
+             safety_backup_id, workspace_id, created_by, created_by_name, reason,
+             counts, payload_json, byte_size, created_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)`,
+          [
+            entry.safetyBackupId,
+            workspaceId,
+            entry.createdBy,
+            entry.createdByName,
+            entry.reason,
+            JSON.stringify(entry.counts),
+            entry.payloadJson,
+            entry.byteSize,
+            entry.createdAt,
+          ]
+        );
+
+        const keepCount = Math.max(1, Math.min(10, Math.floor(maxKeep)));
+        await client.query(
+          `DELETE FROM safety_backups
+           WHERE workspace_id = $1
+             AND safety_backup_id NOT IN (
+               SELECT safety_backup_id
+               FROM safety_backups
+               WHERE workspace_id = $1
+               ORDER BY created_at DESC
+               LIMIT $2
+             )`,
+          [workspaceId, keepCount]
+        );
+
+        await client.query('COMMIT');
+        return {
+          safetyBackupId: entry.safetyBackupId,
+          createdBy: entry.createdBy,
+          createdByName: entry.createdByName,
+          reason: entry.reason,
+          counts: entry.counts,
+          byteSize: entry.byteSize,
+          createdAt: entry.createdAt,
+        };
+      } catch (err) {
+        if (client) {
+          await client.query('ROLLBACK').catch(() => {});
+        }
+        if (err instanceof DatabaseConfigurationError) throw err;
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL saveSafetyBackup failed: ${msg}`, err);
+      } finally {
+        if (client) {
+          client.release();
+        }
+      }
+    },
+    async getSafetyBackup(
+      workspaceId: string,
+      safetyBackupId: string
+    ): Promise<{ summary: SafetyBackupSummary; payloadJson: string } | null> {
+      try {
+        const pool = getPool();
+        await ensureBackupTablesExist(pool);
+        const res = await pool.query<Record<string, unknown>>(
+          `SELECT safety_backup_id, created_by, created_by_name, reason, counts, payload_json, byte_size, created_at
+           FROM safety_backups
+           WHERE workspace_id = $1 AND safety_backup_id = $2`,
+          [workspaceId, safetyBackupId]
+        );
+        if (res.rows.length === 0) return null;
+        const row = res.rows[0];
+        const rawPayload = row.payload_json;
+        const payloadJson = typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload);
+        return {
+          summary: {
+            safetyBackupId: String(row.safety_backup_id),
+            createdBy: String(row.created_by),
+            createdByName: String(row.created_by_name),
+            reason: String(row.reason),
+            counts: normalizeCountsJson(row.counts),
+            byteSize: Number(row.byte_size ?? Buffer.byteLength(payloadJson, 'utf8')),
+            createdAt: toIsoString(row.created_at),
+          },
+          payloadJson,
+        };
+      } catch (err) {
+        if (err instanceof DatabaseConfigurationError) throw err;
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL getSafetyBackup failed: ${msg}`, err);
       }
     },
     async ping(workspaceId: string): Promise<void> {

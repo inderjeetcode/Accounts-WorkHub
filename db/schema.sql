@@ -217,3 +217,41 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 CREATE INDEX IF NOT EXISTS idx_notifications_ws_user_read
   ON notifications (workspace_id, user_id, is_read, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS safety_backups (
+  safety_backup_id VARCHAR(128) PRIMARY KEY,
+  workspace_id     VARCHAR(128) NOT NULL REFERENCES settings(workspace_id) ON DELETE RESTRICT,
+  created_by       VARCHAR(128) NOT NULL,
+  created_by_name  VARCHAR(120) NOT NULL,
+  reason           VARCHAR(64)  NOT NULL DEFAULT 'PRE_RESTORE',
+  counts           JSONB        NOT NULL DEFAULT '{}'::jsonb,
+  payload_json     JSONB        NOT NULL,
+  byte_size        INTEGER      NOT NULL CHECK (byte_size >= 0),
+  created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_safety_backups_ws_created
+  ON safety_backups (workspace_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS backup_history (
+  history_id       VARCHAR(128) PRIMARY KEY,
+  workspace_id     VARCHAR(128) NOT NULL REFERENCES settings(workspace_id) ON DELETE RESTRICT,
+  operation_type   VARCHAR(24)  NOT NULL CHECK (operation_type IN ('EXPORT', 'SAFETY_BACKUP', 'RESTORE_MERGE', 'RESTORE_REPLACE')),
+  restore_mode     VARCHAR(16)  CHECK (restore_mode IN ('MERGE', 'REPLACE')),
+  filename         VARCHAR(255) NOT NULL,
+  backup_version   VARCHAR(32),
+  backup_date      TIMESTAMPTZ,
+  restore_date     TIMESTAMPTZ,
+  manager_user_id  VARCHAR(128) NOT NULL,
+  manager_name     VARCHAR(120) NOT NULL,
+  imported_count   INTEGER      NOT NULL DEFAULT 0 CHECK (imported_count >= 0),
+  skipped_count    INTEGER      NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
+  status           VARCHAR(24)  NOT NULL CHECK (status IN ('SUCCESS', 'FAILED', 'ABORTED')),
+  safety_backup_id VARCHAR(128),
+  summary          TEXT         NOT NULL DEFAULT '',
+  created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_backup_history_ws_created
+  ON backup_history (workspace_id, created_at DESC);
+

@@ -63,6 +63,8 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
     'task_comments',
     'activity_logs',
     'notifications',
+    'safety_backups',
+    'backup_history',
   ] as const;
 
   let tables: Record<string, TableMap> = Object.fromEntries(tableNames.map((t) => [t, new Map()]));
@@ -186,6 +188,10 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
             task_comments_tbl: createdTables.has('task_comments') ? 'task_comments' : null,
             activity_logs_tbl: createdTables.has('activity_logs') ? 'activity_logs' : null,
             notifications_tbl: createdTables.has('notifications') ? 'notifications' : null,
+            safety_backups_tbl: createdTables.has('safety_backups') ? 'safety_backups' : null,
+            backup_history_tbl: createdTables.has('backup_history') ? 'backup_history' : null,
+            safety_tbl: createdTables.has('safety_backups') ? 'safety_backups' : null,
+            history_tbl: createdTables.has('backup_history') ? 'backup_history' : null,
           };
           return { rows: [row as unknown as R], rowCount: 1 };
         }
@@ -524,11 +530,103 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
           return { rows: [], rowCount: 1 };
         }
 
+        if (upper.startsWith('INSERT INTO SAFETY_BACKUPS ')) {
+          const [safety_backup_id, workspace_id, created_by, created_by_name, reason, counts, payload_json, byte_size, created_at] = params;
+          t.safety_backups.set(String(safety_backup_id), {
+            safety_backup_id,
+            workspace_id,
+            created_by,
+            created_by_name,
+            reason,
+            counts: typeof counts === 'string' ? JSON.parse(counts) : counts,
+            payload_json: typeof payload_json === 'string' ? payload_json : JSON.stringify(payload_json),
+            byte_size,
+            created_at,
+          });
+          return { rows: [], rowCount: 1 };
+        }
+        if (upper.startsWith('INSERT INTO BACKUP_HISTORY ')) {
+          const [
+            history_id,
+            workspace_id,
+            operation_type,
+            restore_mode,
+            filename,
+            backup_version,
+            backup_date,
+            restore_date,
+            manager_user_id,
+            manager_name,
+            imported_count,
+            skipped_count,
+            status,
+            safety_backup_id,
+            summary,
+            created_at,
+          ] = params;
+          t.backup_history.set(String(history_id), {
+            history_id,
+            workspace_id,
+            operation_type,
+            restore_mode,
+            filename,
+            backup_version,
+            backup_date,
+            restore_date,
+            manager_user_id,
+            manager_name,
+            imported_count,
+            skipped_count,
+            status,
+            safety_backup_id,
+            summary,
+            created_at,
+          });
+          return { rows: [], rowCount: 1 };
+        }
+
+        // Bounded retention delete on safety_backups
+        if (upper.startsWith('DELETE FROM SAFETY_BACKUPS WHERE WORKSPACE_ID = $1 AND SAFETY_BACKUP_ID NOT IN')) {
+          const wsId = String(params[0]);
+          const keepCount = Number(params[1] ?? 3);
+          const wsEntries = Array.from(t.safety_backups.values())
+            .filter((r) => r.workspace_id === wsId)
+            .sort((a, b) => (String(a.created_at) > String(b.created_at) ? -1 : 1));
+          let deleted = 0;
+          for (const stale of wsEntries.slice(keepCount)) {
+            if (t.safety_backups.delete(String(stale.safety_backup_id))) deleted += 1;
+          }
+          return { rows: [], rowCount: deleted };
+        }
+
+        // Non-preserved session delete during Replace restore
+        if (upper.startsWith('DELETE FROM SESSIONS WHERE WORKSPACE_ID = $1 AND SESSION_ID <> $2')) {
+          const [wsId, keepSid] = params;
+          let deleted = 0;
+          for (const [sid, sRow] of t.sessions.entries()) {
+            if (sRow.workspace_id === wsId && sid !== keepSid) {
+              t.sessions.delete(sid);
+              deleted += 1;
+            }
+          }
+          return { rows: [], rowCount: deleted };
+        }
+
         // DELETE queries
         const deleteMatch = sql.match(/^DELETE FROM ([a-z_]+) WHERE ([a-z_]+) = \$1$/i);
         if (deleteMatch) {
           const [, tblName, pkCol] = deleteMatch;
           const key = String(params[0]);
+          if (tblName === 'sessions' && pkCol === 'workspace_id') {
+            let deleted = 0;
+            for (const [sid, sRow] of t.sessions.entries()) {
+              if (sRow.workspace_id === key) {
+                t.sessions.delete(sid);
+                deleted += 1;
+              }
+            }
+            return { rows: [], rowCount: deleted };
+          }
           const existed = t[tblName]?.delete(key) ?? false;
           // Mirror ON DELETE CASCADE for tasks -> task_instances & task_comments
           if (tblName === 'tasks' && pkCol === 'task_id') {
@@ -555,6 +653,34 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
             ? rows.filter((r) => r.workspace_id === params[0])
             : rows.filter((r) => r.task_id === params[0]);
           return { rows: filtered.map((r) => ({ ...r })) as unknown as R[], rowCount: filtered.length };
+        }
+
+        if (upper.includes('FROM SAFETY_BACKUPS WHERE WORKSPACE_ID = $1 AND SAFETY_BACKUP_ID = $2')) {
+          const [wsId, sbId] = params;
+          const row = t.safety_backups.get(String(sbId));
+          const rows = row && row.workspace_id === wsId ? [{ ...row }] : [];
+          return { rows: rows as unknown as R[], rowCount: rows.length };
+        }
+
+        if (upper.includes('FROM SAFETY_BACKUPS WHERE WORKSPACE_ID = $1 ORDER BY CREATED_AT DESC')) {
+          const wsId = String(params[0]);
+          const rows = Array.from(t.safety_backups.values())
+            .filter((r) => r.workspace_id === wsId)
+            .sort((a, b) => (String(a.created_at) > String(b.created_at) ? -1 : 1))
+            .slice(0, 20)
+            .map((r) => ({ ...r }));
+          return { rows: rows as unknown as R[], rowCount: rows.length };
+        }
+
+        if (upper.includes('FROM BACKUP_HISTORY WHERE WORKSPACE_ID = $1 ORDER BY CREATED_AT DESC LIMIT $2')) {
+          const wsId = String(params[0]);
+          const lim = Number(params[1] ?? 50);
+          const rows = Array.from(t.backup_history.values())
+            .filter((r) => r.workspace_id === wsId)
+            .sort((a, b) => (String(a.created_at) > String(b.created_at) ? -1 : 1))
+            .slice(0, lim)
+            .map((r) => ({ ...r }));
+          return { rows: rows as unknown as R[], rowCount: rows.length };
         }
 
         const selectMatch = sql.match(/FROM ([a-z_]+) WHERE ([a-z_]+) = \$1$/i);
@@ -1785,6 +1911,74 @@ describe('Fresh Neon Database Schema, Idempotent Manager Bootstrap & Netlify Han
       )) as { statusCode: number; body: string };
       assert.equal(taskCompleteRes.statusCode, 200);
       assert.equal(JSON.parse(taskCompleteRes.body).task.status, 'COMPLETED');
+
+      // 3b. Backup & Restore lifecycle directly on Neon PostgreSQL driver via Netlify handler
+      const pgExportRes = (await netlifyHandler(
+        {
+          httpMethod: 'GET',
+          path: '/api/backup/export',
+          headers: { authorization: mgrAuthHeader },
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(pgExportRes.statusCode, 200);
+      const pgBackup = JSON.parse(pgExportRes.body);
+      assert.equal(pgBackup.backupVersion, '1.0');
+      assert.equal(pgBackup.data.tasks.length, 1);
+
+      const pgPreviewRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/backup/preview',
+          headers: {
+            'content-type': 'application/json',
+            'x-requested-with': 'WorkHub',
+            authorization: mgrAuthHeader,
+          },
+          body: JSON.stringify({ filename: 'pg-snap.json', backup: pgBackup }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(pgPreviewRes.statusCode, 200);
+      assert.equal(JSON.parse(pgPreviewRes.body).valid, true);
+
+      const pgReplaceRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/backup/restore',
+          headers: {
+            'content-type': 'application/json',
+            'x-requested-with': 'WorkHub',
+            authorization: mgrAuthHeader,
+          },
+          body: JSON.stringify({
+            filename: 'pg-snap.json',
+            backup: pgBackup,
+            mode: 'REPLACE',
+            confirm: true,
+            confirmReplace: true,
+          }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(pgReplaceRes.statusCode, 200);
+      const pgReplaceJson = JSON.parse(pgReplaceRes.body);
+      assert.equal(pgReplaceJson.success, true);
+      assert.ok(pgReplaceJson.safetyBackup.safetyBackupId);
+
+      const pgHistoryRes = (await netlifyHandler(
+        {
+          httpMethod: 'GET',
+          path: '/api/backup/history',
+          headers: { authorization: mgrAuthHeader },
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(pgHistoryRes.statusCode, 200);
+      const pgHistJson = JSON.parse(pgHistoryRes.body);
+      assert.ok(pgHistJson.lastBackupDate);
+      assert.ok(pgHistJson.lastRestoreDate);
+      assert.ok(pgHistJson.history.some((h: { operationType: string }) => h.operationType === 'RESTORE_REPLACE'));
 
       // 4. Cold start fails cleanly with 503 JSON + CORS headers when DATABASE_URL is missing,
       // and OPTIONS preflight always succeeds (204) without triggering browser Failed-to-fetch errors.
