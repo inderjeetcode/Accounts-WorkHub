@@ -140,8 +140,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     if (!user) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       refreshNotifications();
-    }, 30_000);
+    }, 180_000);
     return () => clearInterval(timer);
   }, [user, refreshNotifications]);
 

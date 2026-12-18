@@ -41,8 +41,13 @@ import {
   checkDatabaseHealth,
   ensureWorkspaceDefaults,
   getActiveStoreInfo,
+  getSettingsRecord,
+  getUserSecretById,
+  listWorkspaceNotifications,
+  listWorkspaceUsers,
   mutateDb,
   readDb,
+  readMetadataState,
 } from './store.ts';
 import type {
   RecurringRule,
@@ -142,8 +147,8 @@ export function createApp(): Express {
     '/api/auth/bootstrap-status',
     asyncHandler(async (_req, res) => {
       await ensureWorkspaceDefaults();
-      const db = await readDb();
-      const hasManager = db.users.some((u) => u.role === 'MANAGER');
+      const users = await listWorkspaceUsers();
+      const hasManager = users.some((u) => u.role === 'MANAGER');
       res.json({ needsSetup: !hasManager });
     })
   );
@@ -227,8 +232,8 @@ export function createApp(): Express {
       return;
     }
 
-    const db = await readDb();
-    const user = db.users.find((u) => u.username.toLowerCase() === normUser);
+    const users = await listWorkspaceUsers();
+    const user = users.find((u) => u.username.toLowerCase() === normUser);
     if (!user) {
       recordFailedLogin(rateKey);
       res.status(401).json({ error: 'Invalid username or password.' });
@@ -240,7 +245,7 @@ export function createApp(): Express {
       return;
     }
 
-    const secret = db.userSecrets.find((s) => s.userId === user.userId);
+    const secret = await getUserSecretById(user.userId);
     if (!secret || !verifyPassword(password, secret.passwordHash)) {
       recordFailedLogin(rateKey);
       res.status(401).json({ error: 'Invalid username or password.' });
@@ -290,15 +295,15 @@ export function createApp(): Express {
 
   // --- WORKSPACE METADATA (DEPARTMENTS, CATEGORIES, SETTINGS) ---
   app.get('/api/meta', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const db = await readDb();
+    const meta = await readMetadataState();
     const isMgr = req.user!.role === 'MANAGER';
     res.json({
-      departments: isMgr ? db.departments : db.departments.filter((d) => d.isActive),
-      categories: isMgr ? db.categories : db.categories.filter((c) => c.isActive),
-      settings: db.settings,
+      departments: isMgr ? meta.departments : meta.departments.filter((d) => d.isActive),
+      categories: isMgr ? meta.categories : meta.categories.filter((c) => c.isActive),
+      settings: meta.settings,
       users: isMgr
-        ? db.users
-        : db.users
+        ? meta.users
+        : meta.users
             .filter((u) => u.userId === req.user!.userId)
             .map((u) => ({ ...u })),
     });
@@ -889,8 +894,8 @@ export function createApp(): Express {
     } = req.body ?? {};
 
     const isMgr = req.user!.role === 'MANAGER';
-    const currentDb = await readDb();
-    const today = getTodayInTimezone(currentDb.settings.timezone);
+    const settings = await getSettingsRecord();
+    const today = getTodayInTimezone(settings.timezone);
     const effectiveStart = isValidDateString(startDate) ? startDate : today;
     const effectiveDue = isValidDateString(dueDate) ? dueDate : effectiveStart;
 
@@ -951,7 +956,8 @@ export function createApp(): Express {
         const spawned = firstDate ? spawnOccurrenceForRule(db, rule, firstDate, now) : null;
         runRecurrenceRollover(db);
         const createdTask = spawned?.task ?? db.tasks.find((t) => t.recurringRuleId === rule.ruleId);
-        return { task: createdTask, rule, status: 201 as const };
+        const view = createdTask ? enrichTasks(db, [createdTask], db.settings.timezone)[0] : null;
+        return { view, rule, status: 201 as const };
       }
 
       const taskId = makeId('tsk');
@@ -997,7 +1003,8 @@ export function createApp(): Express {
         });
       }
 
-      return { task, status: 201 as const };
+      const view = enrichTasks(db, [task], db.settings.timezone)[0];
+      return { view, status: 201 as const };
     });
 
     if ('error' in result) {
@@ -1005,9 +1012,7 @@ export function createApp(): Express {
       return;
     }
 
-    const db = await readDb();
-    const view = result.task ? enrichTasks(db, [result.task], db.settings.timezone)[0] : null;
-    res.status(201).json({ task: view, rule: 'rule' in result ? result.rule : undefined });
+    res.status(201).json({ task: result.view, rule: 'rule' in result ? result.rule : undefined });
   }));
 
   app.patch('/api/tasks/:taskId', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
@@ -1268,7 +1273,11 @@ export function createApp(): Express {
       }
 
       task.updatedAt = now;
-      return { task, nextSpawnedTask, status: 200 as const };
+      const enriched = enrichTasks(db, [task], db.settings.timezone)[0];
+      const nextView = nextSpawnedTask
+        ? enrichTasks(db, [nextSpawnedTask], db.settings.timezone)[0]
+        : null;
+      return { enriched, nextView, status: 200 as const };
     });
 
     if ('error' in result) {
@@ -1276,13 +1285,7 @@ export function createApp(): Express {
       return;
     }
 
-    const db = await readDb();
-    const enriched = enrichTasks(db, [result.task], db.settings.timezone)[0];
-    const nextView = result.nextSpawnedTask
-      ? enrichTasks(db, [result.nextSpawnedTask], db.settings.timezone)[0]
-      : null;
-
-    res.json({ task: enriched, nextRecurringTask: nextView });
+    res.json({ task: result.enriched, nextRecurringTask: result.nextView });
   }));
 
   app.post('/api/tasks/bulk-action', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
@@ -1473,10 +1476,7 @@ export function createApp(): Express {
 
   // --- NOTIFICATIONS ---
   app.get('/api/notifications', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const db = await readDb();
-    const list = db.notifications
-      .filter((n) => n.userId === req.user!.userId)
-      .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+    const list = await listWorkspaceNotifications(req.user!.userId);
     const unreadCount = list.filter((n) => !n.isRead).length;
     res.json({ notifications: list, unreadCount });
   }));

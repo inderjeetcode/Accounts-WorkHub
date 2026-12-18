@@ -209,10 +209,19 @@ export interface FirestoreStoreDriver {
   ping(workspaceId: string): Promise<void>;
 }
 
-const TRANSIENT_CODES = new Set([4, 8, 10, 13, 14, 'ABORTED', 'DEADLINE_EXCEEDED', 'RESOURCE_EXHAUSTED', 'INTERNAL', 'UNAVAILABLE']);
+const TRANSIENT_CODES = new Set([4, 10, 13, 14, 'ABORTED', 'DEADLINE_EXCEEDED', 'INTERNAL', 'UNAVAILABLE']);
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === 8 || code === 'RESOURCE_EXHAUSTED') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg);
+}
 
 function isTransientFirestoreError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
+  if (isQuotaExceededError(err)) return false;
   const code = (err as { code?: unknown }).code;
   if (TRANSIENT_CODES.has(code as string | number)) return true;
   const msg = err instanceof Error ? err.message : '';
@@ -228,6 +237,14 @@ async function withRetry<T>(operationName: string, fn: () => Promise<T>, maxAtte
       lastError = err;
       if (err instanceof DatabaseConfigurationError) {
         throw err;
+      }
+      if (isQuotaExceededError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[FirestoreStore] ${operationName} quota exceeded: ${msg}`);
+        throw new DatabaseUnavailableError(
+          'Firestore daily free-tier quota exceeded (resets at midnight Pacific).',
+          err
+        );
       }
       if (!isTransientFirestoreError(err) || attempt === maxAttempts) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -630,11 +647,90 @@ export async function mutateDb<T>(
   });
 }
 
+export async function getSettingsRecord(workspaceId = activeWorkspaceId): Promise<WorkspaceSettings> {
+  return withRetry('getSettings', async () => {
+    const raw = await activeDriver.getDocument('settings', workspaceId);
+    if (!raw || raw.workspaceId !== workspaceId) {
+      return createDefaultSettings();
+    }
+    return stripWorkspaceField(raw) as unknown as WorkspaceSettings;
+  });
+}
+
+export async function listWorkspaceUsers(workspaceId = activeWorkspaceId): Promise<UserProfile[]> {
+  return withRetry('listUsers', async () => {
+    const docs = await activeDriver.listCollection('users', workspaceId);
+    return docs.map((d) => stripWorkspaceField(d.data) as unknown as UserProfile);
+  });
+}
+
+export async function getUserSecretById(
+  userId: string,
+  workspaceId = activeWorkspaceId
+): Promise<UserSecret | null> {
+  return withRetry('getUserSecret', async () => {
+    const raw = await activeDriver.getDocument('userSecrets', userId);
+    if (!raw || raw.workspaceId !== workspaceId) return null;
+    return stripWorkspaceField(raw) as unknown as UserSecret;
+  });
+}
+
+export async function readMetadataState(workspaceId = activeWorkspaceId): Promise<{
+  departments: Department[];
+  categories: Category[];
+  settings: WorkspaceSettings;
+  users: UserProfile[];
+}> {
+  return withRetry('readMetadata', async () => {
+    const [deptDocs, catDocs, settingsDoc, userDocs] = await Promise.all([
+      activeDriver.listCollection('departments', workspaceId),
+      activeDriver.listCollection('categories', workspaceId),
+      activeDriver.getDocument('settings', workspaceId),
+      activeDriver.listCollection('users', workspaceId),
+    ]);
+    const now = new Date().toISOString();
+    return {
+      departments:
+        deptDocs.length > 0
+          ? deptDocs.map((d) => stripWorkspaceField(d.data) as unknown as Department)
+          : createDefaultDepartments(now),
+      categories:
+        catDocs.length > 0
+          ? catDocs.map((d) => stripWorkspaceField(d.data) as unknown as Category)
+          : createDefaultCategories(now),
+      settings:
+        settingsDoc && settingsDoc.workspaceId === workspaceId
+          ? (stripWorkspaceField(settingsDoc) as unknown as WorkspaceSettings)
+          : createDefaultSettings(now),
+      users: userDocs.map((d) => stripWorkspaceField(d.data) as unknown as UserProfile),
+    };
+  });
+}
+
+export async function listWorkspaceNotifications(
+  userId: string,
+  workspaceId = activeWorkspaceId
+): Promise<AppNotification[]> {
+  return withRetry('listNotifications', async () => {
+    const docs = await activeDriver.listCollection('notifications', workspaceId);
+    return docs
+      .map((d) => stripWorkspaceField(d.data) as unknown as AppNotification)
+      .filter((n) => n.userId === userId)
+      .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+  });
+}
+
 /**
  * Ensures default workspace settings, departments, and categories exist ONLY if missing.
- * Never overwrites existing records or resets a workspace.
+ * Checks the settings anchor doc first (1 read) to avoid scanning all 11 collections.
  */
 export async function ensureWorkspaceDefaults(workspaceId = activeWorkspaceId): Promise<void> {
+  const existingSettings = await withRetry('checkWorkspaceDefaults', () =>
+    activeDriver.getDocument('settings', workspaceId)
+  );
+  if (existingSettings && existingSettings.workspaceId === workspaceId) {
+    return;
+  }
   await mutateDb((_db) => {
     // mutateDb persists initial defaults only when settings/departments/categories are absent
     return true;

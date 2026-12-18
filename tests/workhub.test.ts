@@ -884,6 +884,34 @@ describe('Accounts WorkHub Firestore Persistence & End-to-End Suite (Scenarios A
       const healthDown = await apiCall('/api/health');
       assert.equal(healthDown.status, 503);
       assert.equal(healthDown.json.code, 'DatabaseUnavailableError');
+
+      // Quota exceeded (code 8 / RESOURCE_EXHAUSTED) must fail fast (1 call, zero retry amplification)
+      let quotaAttemptCount = 0;
+      setStoreDriverForTests({
+        mode: 'test-memory',
+        projectId: 'sample-test-project',
+        databaseId: 'inmemory-default',
+        async listCollection() {
+          quotaAttemptCount += 1;
+          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
+        },
+        async getDocument() {
+          quotaAttemptCount += 1;
+          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
+        },
+        async runTransactionalStateMutation() {
+          quotaAttemptCount += 1;
+          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
+        },
+        async ping() {
+          quotaAttemptCount += 1;
+          throw Object.assign(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'), { code: 8 });
+        },
+      });
+      const quotaRes = await apiCall('/api/auth/bootstrap-status');
+      assert.equal(quotaRes.status, 503);
+      assert.equal(quotaAttemptCount, 1);
+      assert.match(quotaRes.json.error, /quota exceeded/i);
     } finally {
       setStoreDriverForTests(sharedDriver);
     }
