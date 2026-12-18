@@ -1646,7 +1646,11 @@ describe('Fresh Neon Database Schema, Idempotent Manager Bootstrap & Netlify Han
       assert.equal(healthBody.status, 'ok');
       assert.equal(healthBody.activeBackend, 'postgres');
       assert.equal(healthBody.database.ok, true);
+      assert.equal(healthBody.database.available, true);
+      assert.equal(healthBody.database.connected, true);
       assert.equal(healthBody.database.backend, 'postgres');
+      assert.equal(healthBody.database.databaseName, 'workhub');
+      assert.ok(healthBody.checkedAt);
       assert.equal(freshPool.tables.users.size, 1);
 
       // 2. Public manager setup is blocked (403) because env bootstrap already created the manager

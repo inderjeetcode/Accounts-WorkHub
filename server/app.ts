@@ -249,16 +249,20 @@ export function createApp(): Express {
     asyncHandler(async (_req, res) => {
       const dbHealth = await checkDatabaseHealth();
       const backend = dbHealth.mode === 'postgres' ? 'postgres' : dbHealth.mode;
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
         status: 'ok',
         timezone: DEFAULT_TIMEZONE,
         activeBackend: backend,
+        workspaceId: dbHealth.workspaceId,
+        checkedAt: new Date().toISOString(),
         database: {
           ok: dbHealth.ok,
           available: dbHealth.ok,
           backend,
           mode: dbHealth.mode,
           connected: true,
+          databaseName: dbHealth.databaseId,
         },
       });
     })
@@ -400,6 +404,10 @@ export function createApp(): Express {
     }
 
     clearLoginRateLimit(rateKey);
+    const previousToken = extractTokenFromRequest(req);
+    if (previousToken) {
+      await revokeSessionToken(previousToken).catch(() => {});
+    }
     const token = await createSession(user);
     setSessionCookie(req, res, token);
     res.json({ user, token });
