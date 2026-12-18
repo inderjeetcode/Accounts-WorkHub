@@ -166,6 +166,51 @@ export async function initializeWorkspaceAtColdStart(): Promise<{ todayDate: str
   return { todayDate };
 }
 
+export function isAllowedCorsOrigin(origin: string | undefined): origin is string {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === 'accountsworkhub.netlify.app' ||
+      host.endsWith('.netlify.app') ||
+      host.endsWith('.run.app')
+    ) {
+      return true;
+    }
+    const configuredOrigins = [process.env.URL, process.env.DEPLOY_PRIME_URL, process.env.APP_URL]
+      .filter((v): v is string => Boolean(v && v.trim()))
+      .map((v) => {
+        try {
+          return new URL(v.trim()).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean);
+    return configuredOrigins.includes(host);
+  } catch {
+    return false;
+  }
+}
+
+export function applyCorsHeaders(
+  origin: string | undefined,
+  setHeader: (name: string, value: string) => void
+): boolean {
+  if (!isAllowedCorsOrigin(origin)) return false;
+  setHeader('Access-Control-Allow-Origin', origin);
+  setHeader('Vary', 'Origin');
+  setHeader('Access-Control-Allow-Credentials', 'true');
+  setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+  setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  setHeader('Access-Control-Max-Age', '600');
+  return true;
+}
+
 export function createApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -180,6 +225,16 @@ export function createApp(): Express {
     }
     if (req.url === '/api/api' || req.url.startsWith('/api/api/') || req.url.startsWith('/api/api?')) {
       req.url = req.url.slice('/api'.length);
+    }
+    next();
+  });
+
+  app.use('/api', (req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    applyCorsHeaders(origin, (name, val) => res.setHeader(name, val));
+    if (req.method.toUpperCase() === 'OPTIONS') {
+      res.status(204).end();
+      return;
     }
     next();
   });

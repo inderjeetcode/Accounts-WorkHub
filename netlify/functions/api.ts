@@ -1,5 +1,5 @@
 import serverless from 'serverless-http';
-import { createApp, initializeWorkspaceAtColdStart } from '../../server/app.ts';
+import { applyCorsHeaders, createApp, initializeWorkspaceAtColdStart } from '../../server/app.ts';
 import { DatabaseConfigurationError, DatabaseUnavailableError } from '../../server/errors.ts';
 
 const app = createApp();
@@ -46,14 +46,55 @@ function normalizeEventPath(event: unknown): unknown {
   return { ...ev, path: p };
 }
 
+function getHeaderCaseInsensitive(
+  headers: Record<string, unknown> | undefined,
+  name: string
+): string | undefined {
+  if (!headers) return undefined;
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && typeof v === 'string') {
+      return v;
+    }
+  }
+  return undefined;
+}
+
 export const handler = async (event: unknown, context: unknown) => {
+  if (context && typeof context === 'object' && 'callbackWaitsForEmptyEventLoop' in context) {
+    (context as { callbackWaitsForEmptyEventLoop: boolean }).callbackWaitsForEmptyEventLoop = false;
+  }
+
+  const ev = (event && typeof event === 'object' ? event : {}) as {
+    httpMethod?: string;
+    headers?: Record<string, unknown>;
+  };
+  const origin = getHeaderCaseInsensitive(ev.headers, 'origin');
+
+  // Always answer CORS preflight immediately without blocking on DB cold-start initialization
+  if (typeof ev.httpMethod === 'string' && ev.httpMethod.toUpperCase() === 'OPTIONS') {
+    const corsHeaders: Record<string, string> = {};
+    applyCorsHeaders(origin, (k, v) => {
+      corsHeaders[k] = v;
+    });
+    return {
+      statusCode: 204,
+      headers: corsHeaders,
+      body: '',
+    };
+  }
+
   try {
     await ensureInitialized();
   } catch (err) {
     if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
+      const errorHeaders: Record<string, string> = { 'content-type': 'application/json' };
+      applyCorsHeaders(origin, (k, v) => {
+        errorHeaders[k] = v;
+      });
       return {
         statusCode: 503,
-        headers: { 'content-type': 'application/json' },
+        headers: errorHeaders,
         body: JSON.stringify({
           status: 'degraded',
           activeBackend: 'postgres',
@@ -70,6 +111,7 @@ export const handler = async (event: unknown, context: unknown) => {
     }
     throw err;
   }
+
   const normalizedEvent = normalizeEventPath(event);
   return serverlessHandler(
     normalizedEvent as Parameters<typeof serverlessHandler>[0],

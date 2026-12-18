@@ -3,7 +3,15 @@ import { Eye, EyeOff, Lock, RefreshCw, ShieldCheck, UserPlus } from 'lucide-reac
 import { useAuth } from '../context/AuthContext';
 
 export const LoginScreen: React.FC = () => {
-  const { needsSetup, dbError, sessionMessage, login, setupManager, retryBootstrap } = useAuth();
+  const {
+    needsSetup,
+    dbError,
+    retryingConnection,
+    sessionMessage,
+    login,
+    setupManager,
+    retryBootstrap,
+  } = useAuth();
   const [fullName, setFullName] = useState('');
   const [workspaceName, setWorkspaceName] = useState('Accounts WorkHub');
   const [username, setUsername] = useState('');
@@ -115,11 +123,12 @@ export const LoginScreen: React.FC = () => {
                 <div className="text-xs leading-relaxed">{dbError}</div>
                 <button
                   type="button"
+                  disabled={retryingConnection}
                   onClick={() => retryBootstrap()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Retry Connection
+                  <RefreshCw className={`w-3.5 h-3.5 ${retryingConnection ? 'animate-spin' : ''}`} />
+                  {retryingConnection ? 'Retrying connection...' : 'Retry Connection'}
                 </button>
               </div>
             )}

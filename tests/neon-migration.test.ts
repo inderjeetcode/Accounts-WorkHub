@@ -1682,23 +1682,146 @@ describe('Fresh Neon Database Schema, Idempotent Manager Bootstrap & Netlify Han
       const loginJson = JSON.parse(loginRes.body);
       assert.equal(loginJson.user.role, 'MANAGER');
       assert.ok(loginJson.token);
+      const mgrAuthHeader = `Bearer ${loginJson.token}`;
 
-      // 4. Cold start fails cleanly with 503 JSON when DATABASE_URL is missing (never falls back silently)
+      // 3b. Manager creates employee + employee logs in + task create, update, completion via Netlify handler
+      const empCreateRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/employees',
+          headers: {
+            'content-type': 'application/json',
+            'x-requested-with': 'WorkHub',
+            authorization: mgrAuthHeader,
+          },
+          body: JSON.stringify({
+            fullName: 'Neha Sharma',
+            username: 'neha.acct',
+            password: 'EmployeePass!2026',
+            departmentId: 'dept_accounts',
+            role: 'TEAM_MEMBER',
+            isActive: true,
+          }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(empCreateRes.statusCode, 201);
+      const createdEmp = JSON.parse(empCreateRes.body).employee;
+
+      const empLoginRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/auth/login',
+          headers: { 'content-type': 'application/json', 'x-requested-with': 'WorkHub' },
+          body: JSON.stringify({
+            username: 'neha.acct',
+            password: 'EmployeePass!2026',
+          }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(empLoginRes.statusCode, 200);
+      const empToken = JSON.parse(empLoginRes.body).token;
+      const empAuthHeader = `Bearer ${empToken}`;
+
+      const todayStr = getTodayInTimezone('Asia/Kolkata');
+      const taskCreateRes = (await netlifyHandler(
+        {
+          httpMethod: 'POST',
+          path: '/api/tasks',
+          headers: {
+            'content-type': 'application/json',
+            'x-requested-with': 'WorkHub',
+            authorization: mgrAuthHeader,
+          },
+          body: JSON.stringify({
+            title: 'Verify GST Input Credit',
+            description: 'Reconcile GSTR-2B register',
+            assignedTo: createdEmp.userId,
+            categoryId: 'cat_reconciliation',
+            priority: 'HIGH',
+            taskType: 'ONE_TIME',
+            startDate: todayStr,
+            dueDate: todayStr,
+          }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(taskCreateRes.statusCode, 201);
+      const createdTask = JSON.parse(taskCreateRes.body).task;
+
+      const taskProgressRes = (await netlifyHandler(
+        {
+          httpMethod: 'PATCH',
+          path: `/api/tasks/${createdTask.taskId}`,
+          headers: {
+            'content-type': 'application/json',
+            'x-requested-with': 'WorkHub',
+            authorization: empAuthHeader,
+          },
+          body: JSON.stringify({ status: 'IN_PROGRESS' }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(taskProgressRes.statusCode, 200);
+      assert.equal(JSON.parse(taskProgressRes.body).task.status, 'IN_PROGRESS');
+
+      const taskCompleteRes = (await netlifyHandler(
+        {
+          httpMethod: 'PATCH',
+          path: `/api/tasks/${createdTask.taskId}`,
+          headers: {
+            'content-type': 'application/json',
+            'x-requested-with': 'WorkHub',
+            authorization: empAuthHeader,
+          },
+          body: JSON.stringify({ status: 'COMPLETED' }),
+        },
+        {}
+      )) as { statusCode: number; body: string };
+      assert.equal(taskCompleteRes.statusCode, 200);
+      assert.equal(JSON.parse(taskCompleteRes.body).task.status, 'COMPLETED');
+
+      // 4. Cold start fails cleanly with 503 JSON + CORS headers when DATABASE_URL is missing,
+      // and OPTIONS preflight always succeeds (204) without triggering browser Failed-to-fetch errors.
       setPostgresPoolForTests(null);
       delete process.env.DATABASE_URL;
       resetNetlifyInitForTests();
       setStoreDriverForTests(createPostgresDriver());
 
+      const preflightRes = (await netlifyHandler(
+        {
+          httpMethod: 'OPTIONS',
+          path: '/api/auth/bootstrap-status',
+          headers: {
+            origin: 'https://deploy-preview-1--accountsworkhub.netlify.app',
+          },
+          queryStringParameters: {},
+        },
+        {}
+      )) as { statusCode: number; headers?: Record<string, string>; body: string };
+      assert.equal(preflightRes.statusCode, 204);
+      assert.equal(
+        preflightRes.headers?.['Access-Control-Allow-Origin'],
+        'https://deploy-preview-1--accountsworkhub.netlify.app'
+      );
+
       const missingDbRes = (await netlifyHandler(
         {
           httpMethod: 'GET',
           path: '/api/health',
-          headers: {},
+          headers: {
+            origin: 'https://deploy-preview-1--accountsworkhub.netlify.app',
+          },
           queryStringParameters: {},
         },
         {}
-      )) as { statusCode: number; body: string };
+      )) as { statusCode: number; headers?: Record<string, string>; body: string };
       assert.equal(missingDbRes.statusCode, 503);
+      assert.equal(
+        missingDbRes.headers?.['Access-Control-Allow-Origin'],
+        'https://deploy-preview-1--accountsworkhub.netlify.app'
+      );
       const missingJson = JSON.parse(missingDbRes.body);
       assert.equal(missingJson.status, 'degraded');
       assert.equal(missingJson.activeBackend, 'postgres');

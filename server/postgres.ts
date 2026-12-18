@@ -113,8 +113,9 @@ export function getNeonPool(): Pool {
   const pool = new Pool({
     connectionString,
     max: maxPool,
-    idleTimeoutMillis: 10_000,
+    idleTimeoutMillis: 5_000,
     connectionTimeoutMillis: 10_000,
+    allowExitOnIdle: true,
   });
   pool.on('error', (err: Error) => {
     console.error('[NeonPool] Unexpected idle client error:', sanitizeConnectionErrors(err.message));

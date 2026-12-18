@@ -44,10 +44,35 @@ export function setUnauthorizedHandler(handler: (() => void) | null) {
   unauthorizedHandler = handler;
 }
 
-const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-const API_BASE_URL = RAW_API_BASE.replace(/\/api$/i, '');
+function resolveApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  if (!raw) return '';
 
-function buildApiUrl(path: string): string {
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (typeof window !== 'undefined' && window.location) {
+      const currentHost = window.location.hostname.toLowerCase();
+      const targetHost = parsed.hostname.toLowerCase();
+      const targetIsLocal = targetHost === 'localhost' || targetHost === '127.0.0.1';
+      const currentIsLocal = currentHost === 'localhost' || currentHost === '127.0.0.1';
+      // Never allow an accidental localhost VITE_API_BASE_URL to break a deployed HTTPS build
+      if (targetIsLocal && !currentIsLocal) {
+        return '';
+      }
+      if (parsed.origin === window.location.origin) {
+        return '';
+      }
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
+
+export function buildApiUrl(path: string): string {
   const normalizedPath = (path.startsWith('/') ? path : `/${path}`).replace(/^\/api\/api(\/|$)/, '/api$1');
   return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
 }
@@ -61,6 +86,41 @@ const AUTH_EXEMPT_401_PATHS = new Set([
   '/api/auth/change-password',
 ]);
 
+const REQUEST_TIMEOUT_MS = 20_000;
+
+async function fetchWithTimeout(url: string, options: RequestInit): Promise<Response> {
+  if (options.signal || typeof AbortController === 'undefined') {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function formatTransportError(err: unknown, targetPath: string): ApiError {
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return new ApiError(
+      `Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s while connecting to ${targetPath}. Please retry.`,
+      504,
+      'RequestTimeout'
+    );
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/failed to fetch|load failed|networkerror|network request failed|fetch/i.test(raw)) {
+    const baseHint = API_BASE_URL ? ` (${API_BASE_URL}${targetPath})` : ` (${targetPath})`;
+    return new ApiError(
+      `Unable to reach the WorkHub API service${baseHint}. Verify network connectivity, Netlify Functions status, or cross-origin configuration, then retry.`,
+      0,
+      'NetworkError'
+    );
+  }
+  return new ApiError(raw || `Unable to complete request to ${targetPath}.`, 0, 'NetworkError');
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'WorkHub');
@@ -72,20 +132,50 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
 
   const normalizedPath = (path.startsWith('/') ? path : `/${path}`).replace(/^\/api\/api(\/|$)/, '/api$1');
-  const res = await fetch(buildApiUrl(normalizedPath), {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  const targetUrl = buildApiUrl(normalizedPath);
+
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(targetUrl, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (err) {
+    // If another endpoint failed at transport level, probe /api/health to see if DB/backend gives a specific safe message
+    if (normalizedPath !== '/api/health') {
+      try {
+        const healthRes = await fetchWithTimeout(buildApiUrl('/api/health'), {
+          headers: { 'X-Requested-With': 'WorkHub' },
+          credentials: 'include',
+        });
+        const healthCt = healthRes.headers.get('content-type') || '';
+        if (healthCt.includes('application/json')) {
+          const healthData = (await healthRes.json().catch(() => null)) as {
+            error?: string;
+            code?: string;
+          } | null;
+          if (healthData?.error) {
+            throw new ApiError(healthData.error, healthRes.status, healthData.code);
+          }
+        }
+      } catch (probeErr) {
+        if (probeErr instanceof ApiError) throw probeErr;
+      }
+    }
+    throw formatTransportError(err, normalizedPath);
+  }
 
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
+    let message = `Service returned HTTP ${res.status} for ${normalizedPath}.`;
     let code: string | undefined;
     if (contentType.includes('application/json')) {
       const errData = (await res.json().catch(() => null)) as { error?: string; code?: string } | null;
       if (errData?.error) message = errData.error;
       if (errData?.code) code = errData.code;
+    } else if (contentType.includes('text/html')) {
+      message = `API endpoint ${normalizedPath} returned HTTP ${res.status} HTML instead of JSON. Check Netlify Functions and /api/* redirects.`;
     }
     if (res.status === 401 && !AUTH_EXEMPT_401_PATHS.has(normalizedPath)) {
       unauthorizedHandler?.();
@@ -93,10 +183,35 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     throw new ApiError(message, res.status, code);
   }
 
+  if (contentType.includes('text/html')) {
+    throw new ApiError(
+      `API endpoint ${normalizedPath} returned HTML instead of JSON. Verify Netlify /api/* redirect rules.`,
+      502,
+      'InvalidApiResponse'
+    );
+  }
+
   return res.json() as Promise<T>;
 }
 
+export interface HealthResponse {
+  status: string;
+  timezone?: string;
+  activeBackend?: string;
+  database?: {
+    ok: boolean;
+    available?: boolean;
+    backend?: string;
+    mode?: string;
+    connected?: boolean;
+  };
+  error?: string;
+  code?: string;
+}
+
 export const api = {
+  getHealth: () => request<HealthResponse>('/api/health'),
+
   getBootstrapStatus: () => request<{ needsSetup: boolean }>('/api/auth/bootstrap-status'),
 
   setupManager: (payload: {

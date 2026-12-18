@@ -17,7 +17,6 @@ import { TaskDetailDrawer } from './components/TaskDetailDrawer';
 import { TaskModal } from './components/TaskModal';
 import { TasksView } from './components/TasksView';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { testConnection } from './firebase';
 import type { TaskView, UserProfile } from './types/workhub';
 
 function WorkHubApp() {
@@ -32,10 +31,6 @@ function WorkHubApp() {
 
   const [employeeModalOpen, setEmployeeModalOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<UserProfile | null>(null);
-
-  useEffect(() => {
-    testConnection();
-  }, []);
 
   // Reset to dashboard if role doesn't allow current page
   useEffect(() => {

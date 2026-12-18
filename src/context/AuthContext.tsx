@@ -12,6 +12,7 @@ import type {
 interface AuthContextValue {
   user: UserProfile | null;
   loading: boolean;
+  retryingConnection: boolean;
   needsSetup: boolean;
   dbError: string | null;
   sessionMessage: string | null;
@@ -44,6 +45,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
   const [sessionMessage, setSessionMessage] = useState<string | null>(null);
@@ -100,41 +102,64 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [applyTheme]);
 
-  const loadBootstrap = useCallback(async () => {
-    setLoading(true);
-    try {
-      const boot = await api.getBootstrapStatus();
-      setDbError(null);
-      setNeedsSetup(boot.needsSetup);
-      if (!boot.needsSetup) {
-        let me: { user: UserProfile } | null = null;
-        try {
-          me = await api.me();
-        } catch (err) {
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-            me = null;
-          } else {
-            throw err;
+  const loadBootstrap = useCallback(
+    async (isRetry = false) => {
+      if (isRetry) {
+        setRetryingConnection(true);
+      } else {
+        setLoading(true);
+      }
+      try {
+        const boot = await api.getBootstrapStatus();
+        setDbError(null);
+        setNeedsSetup(boot.needsSetup);
+        if (!boot.needsSetup) {
+          let me: { user: UserProfile } | null = null;
+          try {
+            me = await api.me();
+          } catch (err) {
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+              me = null;
+            } else {
+              throw err;
+            }
+          }
+          if (me?.user) {
+            setUser(me.user);
+            applyTheme(me.user.themePreference || 'light');
+            await Promise.all([refreshMeta(), refreshNotifications()]);
           }
         }
-        if (me?.user) {
-          setUser(me.user);
-          applyTheme(me.user.themePreference || 'light');
-          await Promise.all([refreshMeta(), refreshNotifications()]);
+      } catch (err) {
+        let message =
+          err instanceof Error ? err.message : 'Unable to connect to the database service.';
+        if (err instanceof ApiError && (err.status === 0 || err.status === 502 || err.status === 504)) {
+          try {
+            const health = await api.getHealth();
+            if (health?.error) message = health.error;
+          } catch (healthErr) {
+            if (healthErr instanceof ApiError && healthErr.message) {
+              message = healthErr.message;
+            }
+          }
+        }
+        setDbError(message);
+        setNeedsSetup(false);
+      } finally {
+        if (isRetry) {
+          setRetryingConnection(false);
+        } else {
+          setLoading(false);
         }
       }
-    } catch (err) {
-      setDbError(
-        err instanceof Error ? err.message : 'Unable to connect to the database service.'
-      );
-      setNeedsSetup(false);
-    } finally {
-      setLoading(false);
-    }
-  }, [applyTheme, refreshMeta, refreshNotifications]);
+    },
+    [applyTheme, refreshMeta, refreshNotifications]
+  );
+
+  const retryBootstrap = useCallback(() => loadBootstrap(true), [loadBootstrap]);
 
   useEffect(() => {
-    loadBootstrap();
+    loadBootstrap(false);
   }, [loadBootstrap]);
 
   useEffect(() => {
@@ -209,6 +234,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         user,
         loading,
+        retryingConnection,
         needsSetup,
         dbError,
         sessionMessage,
@@ -224,7 +250,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         login,
         setupManager,
         logout,
-        retryBootstrap: loadBootstrap,
+        retryBootstrap,
         refreshMeta,
         refreshNotifications,
         markNotificationRead,
