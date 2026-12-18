@@ -1327,33 +1327,53 @@ export function createApp(): Express {
       for (const id of taskIds) {
         const task = db.tasks.find((t) => t.taskId === id);
         if (!task) continue;
-        if (action === 'ASSIGN' && typeof assignedTo === 'string' && db.users.some((u) => u.userId === assignedTo)) {
+        const inst = db.taskInstances.find((i) => i.taskId === task.taskId);
+        let mutated = false;
+
+        if (
+          action === 'ASSIGN' &&
+          typeof assignedTo === 'string' &&
+          db.users.some((u) => u.userId === assignedTo && u.isActive)
+        ) {
           task.assignedTo = assignedTo;
+          if (inst) inst.assignedTo = assignedTo;
           affected += 1;
+          mutated = true;
         } else if (action === 'PRIORITY' && VALID_PRIORITIES.includes(priority)) {
           task.priority = priority;
           affected += 1;
+          mutated = true;
         } else if (action === 'STATUS' && VALID_STATUSES.includes(status)) {
+          const prevStatus = task.status;
           task.status = status;
+          if (inst) inst.status = status;
           if (status === 'COMPLETED') {
             task.completedAt = now;
             task.completedBy = req.user!.userId;
-            const inst = db.taskInstances.find((i) => i.taskId === task.taskId);
-            if (inst) {
-              inst.status = 'COMPLETED';
-              inst.completedAt = now;
+            if (inst) inst.completedAt = now;
+            if (prevStatus !== 'COMPLETED') {
+              scheduleNextAfterCompletion(db, task);
             }
-            scheduleNextAfterCompletion(db, task);
+          } else if (prevStatus === 'COMPLETED') {
+            task.completedAt = undefined;
+            task.completedBy = undefined;
+            if (inst) inst.completedAt = undefined;
           }
           affected += 1;
+          mutated = true;
         } else if (action === 'LOCK') {
           task.isLocked = true;
           affected += 1;
+          mutated = true;
         } else if (action === 'UNLOCK') {
           task.isLocked = false;
           affected += 1;
+          mutated = true;
         }
-        task.updatedAt = now;
+
+        if (mutated) {
+          task.updatedAt = now;
+        }
       }
       return affected;
     });

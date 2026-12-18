@@ -6,11 +6,29 @@ import { createServer as createViteServer } from 'vite';
 import { createApp, ensureBootstrapManagerFromEnv } from './server/app.ts';
 import { DEFAULT_TIMEZONE, getTodayInTimezone } from './server/dateUtils.ts';
 import { runRecurrenceRollover } from './server/recurrence.ts';
-import { isQuotaExceededError, mutateDb } from './server/store.ts';
+import {
+  createInMemoryFirestoreDriver,
+  isQuotaExceededError,
+  mutateDb,
+  setStoreDriverForTests,
+} from './server/store.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
+  const configuredBackend = process.env.DB_BACKEND?.trim().toLowerCase();
+  const hasPostgresConfig =
+    (configuredBackend === 'postgres' || configuredBackend === 'neon') &&
+    Boolean(process.env.DATABASE_URL?.trim());
+  const hasFirebaseConfig = Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim());
+
+  if (!hasPostgresConfig && !hasFirebaseConfig) {
+    console.warn(
+      '[WorkHub Server] No database credentials configured — using in-memory store (data resets on restart).'
+    );
+    setStoreDriverForTests(createInMemoryFirestoreDriver());
+  }
+
   let lastAutoRolloverDate: string | null = null;
 
   try {

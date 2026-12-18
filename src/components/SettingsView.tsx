@@ -47,17 +47,27 @@ export const SettingsView: React.FC = () => {
   const handleAddDepartment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newDeptName.trim()) return;
-    await api.createDepartment(newDeptName.trim());
-    setNewDeptName('');
-    await refreshMeta();
+    setError(null);
+    try {
+      await api.createDepartment(newDeptName.trim());
+      setNewDeptName('');
+      await refreshMeta();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create department.');
+    }
   };
 
   const handleAddCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCatName.trim()) return;
-    await api.createCategory(newCatName.trim(), newCatColor);
-    setNewCatName('');
-    await refreshMeta();
+    setError(null);
+    try {
+      await api.createCategory(newCatName.trim(), newCatColor);
+      setNewCatName('');
+      await refreshMeta();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create category.');
+    }
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -153,9 +163,15 @@ export const SettingsView: React.FC = () => {
             <input
               type="checkbox"
               checked={notificationsEnabled}
-              onChange={(e) => {
-                setNotificationsEnabled(e.target.checked);
-                api.updatePreferences({ notificationsEnabled: e.target.checked });
+              onChange={async (e) => {
+                const nextVal = e.target.checked;
+                setNotificationsEnabled(nextVal);
+                try {
+                  await api.updatePreferences({ notificationsEnabled: nextVal });
+                } catch (err) {
+                  setNotificationsEnabled(!nextVal);
+                  setError(err instanceof Error ? err.message : 'Failed to update notification preference.');
+                }
               }}
             />
             Enable in-app task & reminder notifications

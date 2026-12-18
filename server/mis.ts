@@ -351,7 +351,7 @@ export function computeProductivityHeatmap(
 
 function escapeCsvCell(val: unknown): string {
   const s = String(val ?? '');
-  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
