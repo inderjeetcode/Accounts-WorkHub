@@ -5,11 +5,15 @@ import type {
   BackupPreviewResponse,
   BackupRestoreResponse,
   Category,
+  CustomRecurrenceUnit,
   DashboardKPIs,
   Department,
   EmployeeStats,
   HeatmapDay,
+  MonthlyRecurrenceMode,
   PerformanceChartPoint,
+  RecurrenceFrequency,
+  RecurrenceRuleStatus,
   RecurringRule,
   RestoreMode,
   TaskComment,
@@ -369,6 +373,11 @@ export const api = {
     frequency?: string;
     weekdays?: number[];
     monthlyDay?: number;
+    monthlyMode?: MonthlyRecurrenceMode;
+    monthlyWeekOrdinal?: number;
+    monthlyWeekday?: number;
+    customUnit?: CustomRecurrenceUnit;
+    customInterval?: number;
     customIntervalDays?: number;
     endDate?: string;
     isLocked?: boolean;
@@ -431,9 +440,11 @@ export const api = {
       rules: Array<
         RecurringRule & {
           assignedToName: string;
+          createdByName: string;
           categoryName: string;
           currentOpenDueDate: string | null;
           currentCarriedForwardCount: number;
+          canEdit: boolean;
         }
       >;
     }>('/api/recurring-rules'),
@@ -444,27 +455,38 @@ export const api = {
     assignedTo: string;
     priority: TaskPriority;
     categoryId: string;
-    frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
+    frequency: RecurrenceFrequency;
     weekdays?: number[];
     monthlyDay?: number;
+    monthlyMode?: MonthlyRecurrenceMode;
+    monthlyWeekOrdinal?: number;
+    monthlyWeekday?: number;
+    customUnit?: CustomRecurrenceUnit;
+    customInterval?: number;
     customIntervalDays?: number;
     startDate: string;
     endDate?: string;
-    isLocked: boolean;
+    isLocked?: boolean;
   }) =>
     request<{ rule: RecurringRule }>('/api/recurring-rules', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  updateRecurringRule: (ruleId: string, payload: Partial<RecurringRule>) =>
+  updateRecurringRule: (
+    ruleId: string,
+    payload: Partial<Omit<RecurringRule, 'endDate'>> & {
+      endDate?: string | null;
+      status?: RecurrenceRuleStatus;
+    }
+  ) =>
     request<{ rule: RecurringRule }>(`/api/recurring-rules/${ruleId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
   deleteRecurringRule: (ruleId: string) =>
-    request<{ success: boolean }>(`/api/recurring-rules/${ruleId}`, { method: 'DELETE' }),
+    request<{ success: boolean; rule?: RecurringRule }>(`/api/recurring-rules/${ruleId}`, { method: 'DELETE' }),
 
   runRollover: (simulateDate?: string) =>
     request<{ shiftedCount: number; spawnedCount: number; overdueNotifiedCount: number }>(

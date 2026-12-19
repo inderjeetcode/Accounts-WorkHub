@@ -501,6 +501,41 @@ export function validateAndNormalizeBackup(
     if (endDate && endDate < startDate) {
       throw new BackupValidationError(`Recurring rule "${ruleId}" has endDate before startDate.`);
     }
+    const monthlyMode =
+      item.monthlyMode === 'WEEKDAY_PATTERN' || item.monthlyMode === 'DAY_OF_MONTH'
+        ? item.monthlyMode
+        : undefined;
+    const rawOrdinal =
+      item.monthlyWeekOrdinal !== undefined && item.monthlyWeekOrdinal !== null
+        ? Number(item.monthlyWeekOrdinal)
+        : undefined;
+    const monthlyWeekOrdinal =
+      rawOrdinal !== undefined && [1, 2, 3, 4, -1].includes(rawOrdinal) ? rawOrdinal : undefined;
+    const rawMonthlyWeekday =
+      item.monthlyWeekday !== undefined && item.monthlyWeekday !== null
+        ? Number(item.monthlyWeekday)
+        : undefined;
+    const monthlyWeekday =
+      rawMonthlyWeekday !== undefined && Number.isInteger(rawMonthlyWeekday) && rawMonthlyWeekday >= 0 && rawMonthlyWeekday <= 6
+        ? rawMonthlyWeekday
+        : undefined;
+    const customUnit =
+      item.customUnit === 'DAYS' || item.customUnit === 'WEEKS' || item.customUnit === 'MONTHS'
+        ? item.customUnit
+        : undefined;
+    const rawCustomInterval =
+      item.customInterval !== undefined && item.customInterval !== null
+        ? Number(item.customInterval)
+        : undefined;
+    const customInterval =
+      rawCustomInterval !== undefined && Number.isInteger(rawCustomInterval) && rawCustomInterval >= 1 && rawCustomInterval <= 365
+        ? rawCustomInterval
+        : undefined;
+    const status =
+      item.status === 'ACTIVE' || item.status === 'PAUSED' || item.status === 'CANCELLED'
+        ? item.status
+        : undefined;
+    const isActive = status ? status === 'ACTIVE' : typeof item.isActive === 'boolean' ? item.isActive : true;
     return {
       ruleId,
       title: requireNonEmptyString(item, 'title', `recurringRules[${idx}]`, 200),
@@ -511,16 +546,22 @@ export function validateAndNormalizeBackup(
       weekdays,
       monthlyDay:
         item.monthlyDay !== undefined && item.monthlyDay !== null ? Number(item.monthlyDay) : undefined,
+      ...(monthlyMode ? { monthlyMode } : {}),
+      ...(monthlyWeekOrdinal !== undefined ? { monthlyWeekOrdinal } : {}),
+      ...(monthlyWeekday !== undefined ? { monthlyWeekday } : {}),
       customIntervalDays:
         item.customIntervalDays !== undefined && item.customIntervalDays !== null
           ? Number(item.customIntervalDays)
           : undefined,
+      ...(customUnit ? { customUnit } : {}),
+      ...(customInterval !== undefined ? { customInterval } : {}),
       startDate,
       ...(endDate ? { endDate } : {}),
       priority,
       categoryId,
       isLocked: typeof item.isLocked === 'boolean' ? item.isLocked : false,
-      isActive: typeof item.isActive === 'boolean' ? item.isActive : true,
+      isActive,
+      ...(status ? { status } : {}),
       createdAt: requireIsoTimestamp(item, 'createdAt', `recurringRules[${idx}]`, backupCreatedAt),
       updatedAt: requireIsoTimestamp(item, 'updatedAt', `recurringRules[${idx}]`, backupCreatedAt),
     };

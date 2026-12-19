@@ -103,6 +103,7 @@ export const Layout: React.FC<LayoutProps> = ({
         { id: 'my_tasks', label: 'My Tasks', icon: <CheckSquare className="w-4 h-4" /> },
         { id: 'calendar', label: 'Calendar', icon: <CalendarDays className="w-4 h-4" /> },
         { id: 'kanban', label: 'Kanban Board', icon: <Kanban className="w-4 h-4" /> },
+        { id: 'recurring', label: 'Recurring Tasks', icon: <Repeat className="w-4 h-4" /> },
         { id: 'mis', label: 'My Performance', icon: <BarChart3 className="w-4 h-4" /> },
         {
           id: 'notifications',

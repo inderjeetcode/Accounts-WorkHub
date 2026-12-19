@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
+import { describeRecurrenceRule } from '../lib/recurrenceFormat';
 import type { ActivityLog, RecurringRule, TaskComment, TaskStatus, TaskView } from '../types/workhub';
 import { PriorityBadge, StatusBadge, UserAvatar } from './BadgeHelpers';
 
@@ -274,7 +275,7 @@ export const TaskDetailDrawer: React.FC<TaskDetailDrawerProps> = ({
                   </p>
                   {rule && (
                     <div className="mt-2 text-xs text-[#85839A] dark:text-[#A3A0BC]">
-                      Recurrence Rule: {rule.frequency} · Anchor Start {rule.startDate}
+                      Recurrence Rule: {describeRecurrenceRule(rule)} · Start {rule.startDate}
                       {rule.endDate ? ` · Ends ${rule.endDate}` : ''}
                     </div>
                   )}

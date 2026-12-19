@@ -62,6 +62,10 @@ import {
   readMetadataState,
 } from './store.ts';
 import type {
+  CustomRecurrenceUnit,
+  MonthlyRecurrenceMode,
+  RecurrenceFrequency,
+  RecurrenceRuleStatus,
   RecurringRule,
   RestoreMode,
   TaskFrequency,
@@ -87,6 +91,236 @@ function makeId(prefix: string): string {
 const VALID_PRIORITIES: TaskPriority[] = ['URGENT', 'HIGH', 'MEDIUM', 'LOW'];
 const VALID_STATUSES: TaskStatus[] = ['TO_DO', 'IN_PROGRESS', 'COMPLETED'];
 const VALID_FREQUENCIES: TaskFrequency[] = ['ONE_TIME', 'DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'];
+const VALID_RECUR_FREQUENCIES: RecurrenceFrequency[] = ['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'];
+const VALID_MONTHLY_MODES: MonthlyRecurrenceMode[] = ['DAY_OF_MONTH', 'WEEKDAY_PATTERN'];
+const VALID_CUSTOM_UNITS: CustomRecurrenceUnit[] = ['DAYS', 'WEEKS', 'MONTHS'];
+const VALID_RULE_STATUSES: RecurrenceRuleStatus[] = ['ACTIVE', 'PAUSED', 'CANCELLED'];
+const VALID_ORDINALS = [1, 2, 3, 4, -1];
+
+interface NormalizedRecurrenceSchedule {
+  frequency: RecurrenceFrequency;
+  weekdays: number[];
+  monthlyDay?: number;
+  monthlyMode?: MonthlyRecurrenceMode;
+  monthlyWeekOrdinal?: number;
+  monthlyWeekday?: number;
+  customUnit?: CustomRecurrenceUnit;
+  customInterval?: number;
+  customIntervalDays?: number;
+  startDate: string;
+  endDate?: string;
+}
+
+function normalizeWeekdaysInput(raw: unknown): number[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) return null;
+  const cleaned: number[] = [];
+  for (const item of raw) {
+    const n = Number(item);
+    if (!Number.isInteger(n) || n < 0 || n > 6) return null;
+    if (!cleaned.includes(n)) cleaned.push(n);
+  }
+  return cleaned.sort((a, b) => a - b);
+}
+
+function weekdayOfYmd(ymd: string): number {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
+function parseAndValidateRecurrenceSchedule(
+  body: Record<string, unknown>,
+  startDateFallback?: string,
+  existing?: RecurringRule
+): { ok: true; schedule: NormalizedRecurrenceSchedule } | { ok: false; error: string } {
+  const rawFreq = body.frequency !== undefined ? String(body.frequency) : existing?.frequency;
+  if (!rawFreq || !VALID_RECUR_FREQUENCIES.includes(rawFreq as RecurrenceFrequency)) {
+    return { ok: false, error: 'Frequency must be DAILY, WEEKLY, MONTHLY, or CUSTOM.' };
+  }
+  const frequency = rawFreq as RecurrenceFrequency;
+
+  const startDate =
+    body.startDate !== undefined
+      ? String(body.startDate)
+      : existing?.startDate ?? startDateFallback ?? '';
+  if (!isValidDateString(startDate)) {
+    return { ok: false, error: 'A valid start date (YYYY-MM-DD) is required.' };
+  }
+
+  let endDate: string | undefined;
+  if (body.endDate === '' || body.endDate === null) {
+    endDate = undefined;
+  } else if (body.endDate !== undefined) {
+    const candidate = String(body.endDate);
+    if (!isValidDateString(candidate)) {
+      return { ok: false, error: 'End date must be a valid YYYY-MM-DD date.' };
+    }
+    endDate = candidate;
+  } else {
+    endDate = existing?.endDate;
+  }
+
+  if (endDate && endDate < startDate) {
+    return { ok: false, error: 'End date must be on or after start date.' };
+  }
+
+  let weekdays: number[] = [];
+  if (body.weekdays !== undefined) {
+    const parsed = normalizeWeekdaysInput(body.weekdays);
+    if (parsed === null) {
+      return { ok: false, error: 'Weekdays must be an array of integers between 0 (Sun) and 6 (Sat).' };
+    }
+    weekdays = parsed;
+  } else if (existing?.weekdays) {
+    weekdays = [...existing.weekdays];
+  }
+
+  let monthlyMode: MonthlyRecurrenceMode | undefined;
+  let monthlyDay: number | undefined;
+  let monthlyWeekOrdinal: number | undefined;
+  let monthlyWeekday: number | undefined;
+  let customUnit: CustomRecurrenceUnit | undefined;
+  let customInterval: number | undefined;
+  let customIntervalDays: number | undefined;
+
+  if (frequency === 'WEEKLY') {
+    if (weekdays.length === 0) {
+      weekdays = [weekdayOfYmd(startDate)];
+    }
+  } else if (frequency === 'MONTHLY') {
+    weekdays = [];
+    const rawMode =
+      body.monthlyMode !== undefined
+        ? String(body.monthlyMode)
+        : existing?.frequency === 'MONTHLY' && existing.monthlyMode
+          ? existing.monthlyMode
+          : 'DAY_OF_MONTH';
+    if (!VALID_MONTHLY_MODES.includes(rawMode as MonthlyRecurrenceMode)) {
+      return { ok: false, error: 'Monthly mode must be DAY_OF_MONTH or WEEKDAY_PATTERN.' };
+    }
+    monthlyMode = rawMode as MonthlyRecurrenceMode;
+
+    if (monthlyMode === 'WEEKDAY_PATTERN') {
+      const ord =
+        body.monthlyWeekOrdinal !== undefined && body.monthlyWeekOrdinal !== null
+          ? Number(body.monthlyWeekOrdinal)
+          : existing?.monthlyWeekOrdinal;
+      const wd =
+        body.monthlyWeekday !== undefined && body.monthlyWeekday !== null
+          ? Number(body.monthlyWeekday)
+          : existing?.monthlyWeekday;
+      if (ord === undefined || !VALID_ORDINALS.includes(ord)) {
+        return { ok: false, error: 'Monthly weekday pattern requires ordinal: 1 (First), 2 (Second), 3 (Third), 4 (Fourth), or -1 (Last).' };
+      }
+      if (wd === undefined || !Number.isInteger(wd) || wd < 0 || wd > 6) {
+        return { ok: false, error: 'Monthly weekday pattern requires a weekday between 0 (Sun) and 6 (Sat).' };
+      }
+      monthlyWeekOrdinal = ord;
+      monthlyWeekday = wd;
+    } else {
+      const rawDay =
+        body.monthlyDay !== undefined && body.monthlyDay !== null && body.monthlyDay !== ''
+          ? Number(body.monthlyDay)
+          : existing?.monthlyDay ?? Number(startDate.slice(8, 10));
+      if (!Number.isInteger(rawDay) || rawDay < 1 || rawDay > 31) {
+        return { ok: false, error: 'Monthly day must be an integer between 1 and 31.' };
+      }
+      monthlyDay = rawDay;
+    }
+  } else if (frequency === 'CUSTOM') {
+    const rawUnit =
+      body.customUnit !== undefined
+        ? String(body.customUnit)
+        : existing?.frequency === 'CUSTOM' && existing.customUnit
+          ? existing.customUnit
+          : 'DAYS';
+    if (!VALID_CUSTOM_UNITS.includes(rawUnit as CustomRecurrenceUnit)) {
+      return { ok: false, error: 'Custom recurrence unit must be DAYS, WEEKS, or MONTHS.' };
+    }
+    customUnit = rawUnit as CustomRecurrenceUnit;
+
+    const rawInterval =
+      body.customInterval !== undefined && body.customInterval !== null && body.customInterval !== ''
+        ? Number(body.customInterval)
+        : body.customIntervalDays !== undefined && body.customIntervalDays !== null && body.customIntervalDays !== ''
+          ? Number(body.customIntervalDays)
+          : existing?.customInterval ?? existing?.customIntervalDays ?? 1;
+    if (!Number.isInteger(rawInterval) || rawInterval < 1 || rawInterval > 365) {
+      return { ok: false, error: 'Custom repeat interval must be an integer between 1 and 365.' };
+    }
+    customInterval = rawInterval;
+
+    if (customUnit === 'DAYS') {
+      weekdays = [];
+      customIntervalDays = customInterval;
+    } else if (customUnit === 'WEEKS') {
+      customIntervalDays = Math.min(365, customInterval * 7);
+      // Keep weekdays empty if not provided so single-weekday weekly intervals remain backward compatible
+      // with un-migrated 18-column databases; if provided, use exact multi-weekday selection.
+    } else {
+      // MONTHS
+      weekdays = [];
+      const rawMode =
+        body.monthlyMode !== undefined
+          ? String(body.monthlyMode)
+          : existing?.frequency === 'CUSTOM' && existing.customUnit === 'MONTHS' && existing.monthlyMode
+            ? existing.monthlyMode
+            : 'DAY_OF_MONTH';
+      if (!VALID_MONTHLY_MODES.includes(rawMode as MonthlyRecurrenceMode)) {
+        return { ok: false, error: 'Monthly mode must be DAY_OF_MONTH or WEEKDAY_PATTERN.' };
+      }
+      monthlyMode = rawMode as MonthlyRecurrenceMode;
+
+      if (monthlyMode === 'WEEKDAY_PATTERN') {
+        const ord =
+          body.monthlyWeekOrdinal !== undefined && body.monthlyWeekOrdinal !== null
+            ? Number(body.monthlyWeekOrdinal)
+            : existing?.monthlyWeekOrdinal;
+        const wd =
+          body.monthlyWeekday !== undefined && body.monthlyWeekday !== null
+            ? Number(body.monthlyWeekday)
+            : existing?.monthlyWeekday;
+        if (ord === undefined || !VALID_ORDINALS.includes(ord)) {
+          return { ok: false, error: 'Monthly weekday pattern requires ordinal: 1 (First), 2 (Second), 3 (Third), 4 (Fourth), or -1 (Last).' };
+        }
+        if (wd === undefined || !Number.isInteger(wd) || wd < 0 || wd > 6) {
+          return { ok: false, error: 'Monthly weekday pattern requires a weekday between 0 (Sun) and 6 (Sat).' };
+        }
+        monthlyWeekOrdinal = ord;
+        monthlyWeekday = wd;
+      } else {
+        const rawDay =
+          body.monthlyDay !== undefined && body.monthlyDay !== null && body.monthlyDay !== ''
+            ? Number(body.monthlyDay)
+            : existing?.monthlyDay ?? Number(startDate.slice(8, 10));
+        if (!Number.isInteger(rawDay) || rawDay < 1 || rawDay > 31) {
+          return { ok: false, error: 'Monthly day must be an integer between 1 and 31.' };
+        }
+        monthlyDay = rawDay;
+      }
+    }
+  } else {
+    // DAILY
+    weekdays = [];
+  }
+
+  return {
+    ok: true,
+    schedule: {
+      frequency,
+      weekdays,
+      monthlyDay,
+      monthlyMode,
+      monthlyWeekOrdinal,
+      monthlyWeekday,
+      customUnit,
+      customInterval,
+      customIntervalDays,
+      startDate,
+      endDate,
+    },
+  };
+}
 
 function readBootstrapEnvConfig():
   | { configured: false }
@@ -817,82 +1051,90 @@ export function createApp(): Express {
     const catMap = new Map(db.categories.map((c) => [c.categoryId, c.name]));
 
     const rules = db.recurringRules
-      .filter((r) => isMgr || r.assignedTo === req.user!.userId)
+      .filter((r) => isMgr || r.assignedTo === req.user!.userId || r.createdBy === req.user!.userId)
       .map((r) => {
         const openInst = db.taskInstances.find(
           (i) => i.recurringRuleId === r.ruleId && i.status !== 'COMPLETED'
         );
+        const status: RecurrenceRuleStatus =
+          r.status === 'CANCELLED' ? 'CANCELLED' : r.status === 'PAUSED' || !r.isActive ? 'PAUSED' : 'ACTIVE';
         return {
           ...r,
+          status,
           assignedToName: userMap.get(r.assignedTo) ?? 'Unknown',
+          createdByName: userMap.get(r.createdBy) ?? 'Unknown',
           categoryName: catMap.get(r.categoryId) ?? 'General Accounts',
           currentOpenDueDate: openInst?.currentDueDate ?? null,
           currentCarriedForwardCount: openInst?.carriedForwardCount ?? 0,
+          canEdit: isMgr || r.createdBy === req.user!.userId,
         };
       });
 
     res.json({ rules });
   }));
 
-  app.post('/api/recurring-rules', requireAuth, requireManager, asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const {
-      title,
-      description,
-      assignedTo,
-      priority,
-      categoryId,
-      frequency,
-      weekdays,
-      monthlyDay,
-      customIntervalDays,
-      startDate,
-      endDate,
-      isLocked,
-    } = req.body ?? {};
+  app.post('/api/recurring-rules', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const isMgr = req.user!.role === 'MANAGER';
+    const { title, description, assignedTo, priority, categoryId, isLocked } = body;
 
-    if (
-      typeof title !== 'string' ||
-      title.trim().length < 1 ||
-      typeof assignedTo !== 'string' ||
-      !VALID_PRIORITIES.includes(priority) ||
-      !['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'].includes(frequency) ||
-      !isValidDateString(startDate)
-    ) {
-      res.status(400).json({ error: 'Invalid recurring rule configuration.' });
+    if (typeof title !== 'string' || title.trim().length < 1 || !VALID_PRIORITIES.includes(priority as TaskPriority)) {
+      res.status(400).json({ error: 'Valid task title and priority are required.' });
       return;
     }
 
-    if (endDate && (!isValidDateString(endDate) || endDate < startDate)) {
-      res.status(400).json({ error: 'End date must be on or after start date.' });
+    if (!isMgr && isLocked === true) {
+      res.status(403).json({ error: 'Only Managers can lock recurring task templates.' });
       return;
     }
+    if (!isMgr && typeof assignedTo === 'string' && assignedTo.trim() && assignedTo !== req.user!.userId) {
+      res.status(403).json({ error: 'Employees can only create recurring tasks assigned to themselves.' });
+      return;
+    }
+
+    const parsedSchedule = parseAndValidateRecurrenceSchedule(body);
+    if (!parsedSchedule.ok) {
+      res.status(400).json({ error: parsedSchedule.error });
+      return;
+    }
+    const targetAssignedTo = isMgr && typeof assignedTo === 'string' && assignedTo.trim()
+      ? assignedTo.trim()
+      : req.user!.userId;
 
     const result = await mutateDb((db) => {
-      const assignee = db.users.find((u) => u.userId === assignedTo && u.isActive);
+      const assignee = db.users.find((u) => u.userId === targetAssignedTo && u.isActive);
       if (!assignee) return { error: 'Assigned employee not found or inactive.', status: 404 as const };
 
-      const validCategory = db.categories.find((c) => c.categoryId === categoryId)
-        ? categoryId
-        : (db.categories[0]?.categoryId ?? 'cat_general');
+      const validCategory =
+        typeof categoryId === 'string' && db.categories.find((c) => c.categoryId === categoryId)
+          ? categoryId
+          : (db.categories[0]?.categoryId ?? 'cat_general');
 
       const now = new Date().toISOString();
+      const s = parsedSchedule.schedule;
       const rule: RecurringRule = {
         ruleId: makeId('rul'),
         title: title.trim().slice(0, 200),
         description: typeof description === 'string' ? description.trim().slice(0, 2000) : '',
-        assignedTo,
+        assignedTo: targetAssignedTo,
+        // Always derive createdBy from the authenticated session; never trust client input.
         createdBy: req.user!.userId,
-        frequency,
-        weekdays: Array.isArray(weekdays) ? weekdays.filter((w) => Number.isInteger(w) && w >= 0 && w <= 6) : [],
-        monthlyDay: typeof monthlyDay === 'number' ? Math.min(31, Math.max(1, monthlyDay)) : undefined,
-        customIntervalDays:
-          typeof customIntervalDays === 'number' ? Math.min(365, Math.max(1, customIntervalDays)) : undefined,
-        startDate,
-        endDate: endDate || undefined,
-        priority,
+        frequency: s.frequency,
+        weekdays: s.weekdays,
+        monthlyDay: s.monthlyDay,
+        monthlyMode: s.monthlyMode,
+        monthlyWeekOrdinal: s.monthlyWeekOrdinal,
+        monthlyWeekday: s.monthlyWeekday,
+        customUnit: s.customUnit,
+        customInterval: s.customInterval,
+        customIntervalDays: s.customIntervalDays,
+        startDate: s.startDate,
+        endDate: s.endDate,
+        priority: priority as TaskPriority,
         categoryId: validCategory,
-        isLocked: Boolean(isLocked),
+        isLocked: isMgr ? Boolean(isLocked) : false,
         isActive: true,
+        status: 'ACTIVE',
         createdAt: now,
         updatedAt: now,
       };
@@ -917,50 +1159,101 @@ export function createApp(): Express {
     res.status(201).json({ rule: result.rule });
   }));
 
-  app.patch('/api/recurring-rules/:ruleId', requireAuth, requireManager, asyncHandler(async (req, res) => {
-    const {
-      title,
-      description,
-      assignedTo,
-      priority,
-      categoryId,
-      frequency,
-      weekdays,
-      monthlyDay,
-      customIntervalDays,
-      startDate,
-      endDate,
-      isLocked,
-      isActive,
-    } = req.body ?? {};
+  app.patch('/api/recurring-rules/:ruleId', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const isMgr = req.user!.role === 'MANAGER';
 
     const result = await mutateDb((db) => {
       const rule = db.recurringRules.find((r) => r.ruleId === req.params.ruleId);
       if (!rule) return { error: 'Recurring rule not found.', status: 404 as const };
 
-      if (typeof title === 'string' && title.trim()) rule.title = title.trim().slice(0, 200);
-      if (typeof description === 'string') rule.description = description.trim().slice(0, 2000);
-      if (typeof assignedTo === 'string' && db.users.some((u) => u.userId === assignedTo)) {
-        rule.assignedTo = assignedTo;
+      if (!isMgr && rule.createdBy !== req.user!.userId) {
+        return {
+          error: 'You can only edit, pause, resume, or cancel recurring rules you personally created.',
+          status: 403 as const,
+        };
       }
-      if (VALID_PRIORITIES.includes(priority)) rule.priority = priority;
-      if (typeof categoryId === 'string' && db.categories.some((c) => c.categoryId === categoryId)) {
-        rule.categoryId = categoryId;
-      }
-      if (['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'].includes(frequency)) rule.frequency = frequency;
-      if (Array.isArray(weekdays)) rule.weekdays = weekdays;
-      if (typeof monthlyDay === 'number') rule.monthlyDay = Math.min(31, Math.max(1, monthlyDay));
-      if (typeof customIntervalDays === 'number') rule.customIntervalDays = Math.min(365, Math.max(1, customIntervalDays));
-      if (isValidDateString(startDate)) rule.startDate = startDate;
-      if (endDate === '' || endDate === null) rule.endDate = undefined;
-      else if (isValidDateString(endDate)) rule.endDate = endDate;
-      if (typeof isLocked === 'boolean') rule.isLocked = isLocked;
-      if (typeof isActive === 'boolean') rule.isActive = isActive;
 
+      if (!isMgr) {
+        if (body.assignedTo !== undefined && body.assignedTo !== rule.assignedTo) {
+          return { error: 'Only Managers can reassign recurring tasks to another member.', status: 403 as const };
+        }
+        if (body.isLocked !== undefined && Boolean(body.isLocked) !== rule.isLocked) {
+          return { error: 'Only Managers can lock or unlock recurring tasks.', status: 403 as const };
+        }
+      }
+
+      const scheduleKeys = [
+        'frequency',
+        'weekdays',
+        'monthlyDay',
+        'monthlyMode',
+        'monthlyWeekOrdinal',
+        'monthlyWeekday',
+        'customUnit',
+        'customInterval',
+        'customIntervalDays',
+        'startDate',
+        'endDate',
+      ];
+      const touchesSchedule = scheduleKeys.some((k) => k in body);
+      if (touchesSchedule) {
+        const parsed = parseAndValidateRecurrenceSchedule(body, rule.startDate, rule);
+        if (!parsed.ok) {
+          return { error: parsed.error, status: 400 as const };
+        }
+        const s = parsed.schedule;
+        rule.frequency = s.frequency;
+        rule.weekdays = s.weekdays;
+        rule.monthlyDay = s.monthlyDay;
+        rule.monthlyMode = s.monthlyMode;
+        rule.monthlyWeekOrdinal = s.monthlyWeekOrdinal;
+        rule.monthlyWeekday = s.monthlyWeekday;
+        rule.customUnit = s.customUnit;
+        rule.customInterval = s.customInterval;
+        rule.customIntervalDays = s.customIntervalDays;
+        rule.startDate = s.startDate;
+        rule.endDate = s.endDate;
+      }
+
+      if (typeof body.title === 'string' && body.title.trim()) {
+        rule.title = body.title.trim().slice(0, 200);
+      }
+      if (typeof body.description === 'string') {
+        rule.description = body.description.trim().slice(0, 2000);
+      }
+      if (isMgr && typeof body.assignedTo === 'string' && body.assignedTo !== rule.assignedTo) {
+        const targetUser = db.users.find((u) => u.userId === body.assignedTo && u.isActive);
+        if (!targetUser) return { error: 'Assigned employee not found or inactive.', status: 404 as const };
+        rule.assignedTo = targetUser.userId;
+      }
+      if (body.priority !== undefined && VALID_PRIORITIES.includes(body.priority as TaskPriority)) {
+        rule.priority = body.priority as TaskPriority;
+      }
+      if (typeof body.categoryId === 'string' && db.categories.some((c) => c.categoryId === body.categoryId)) {
+        rule.categoryId = body.categoryId;
+      }
+      if (isMgr && typeof body.isLocked === 'boolean') {
+        rule.isLocked = body.isLocked;
+      }
+
+      // Handle explicit status transitions (ACTIVE / PAUSED / CANCELLED) synchronized with isActive
+      if (body.status !== undefined) {
+        if (!VALID_RULE_STATUSES.includes(body.status as RecurrenceRuleStatus)) {
+          return { error: 'Status must be ACTIVE, PAUSED, or CANCELLED.', status: 400 as const };
+        }
+        rule.status = body.status as RecurrenceRuleStatus;
+        rule.isActive = rule.status === 'ACTIVE';
+      } else if (typeof body.isActive === 'boolean') {
+        rule.isActive = body.isActive;
+        rule.status = body.isActive ? 'ACTIVE' : 'PAUSED';
+      }
+
+      // Never mutate rule.createdBy on edit.
       const now = new Date().toISOString();
       rule.updatedAt = now;
 
-      // Sync open (non-completed) task for this rule
+      // Sync open (non-completed) task metadata in place without duplicating instances.
       for (const t of db.tasks) {
         if (t.recurringRuleId === rule.ruleId && t.status !== 'COMPLETED') {
           t.title = rule.title;
@@ -971,6 +1264,8 @@ export function createApp(): Express {
           t.frequency = rule.frequency;
           t.isLocked = rule.isLocked;
           t.updatedAt = now;
+          const inst = db.taskInstances.find((i) => i.taskId === t.taskId);
+          if (inst) inst.assignedTo = rule.assignedTo;
         }
       }
       return { rule, status: 200 as const };
@@ -983,19 +1278,27 @@ export function createApp(): Express {
     res.json({ rule: result.rule });
   }));
 
-  app.delete('/api/recurring-rules/:ruleId', requireAuth, requireManager, asyncHandler(async (req, res) => {
+  app.delete('/api/recurring-rules/:ruleId', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const isMgr = req.user!.role === 'MANAGER';
     const result = await mutateDb((db) => {
-      const idx = db.recurringRules.findIndex((r) => r.ruleId === req.params.ruleId);
-      if (idx === -1) return { error: 'Recurring rule not found.', status: 404 as const };
-      db.recurringRules[idx].isActive = false;
-      db.recurringRules[idx].updatedAt = new Date().toISOString();
-      return { success: true, status: 200 as const };
+      const rule = db.recurringRules.find((r) => r.ruleId === req.params.ruleId);
+      if (!rule) return { error: 'Recurring rule not found.', status: 404 as const };
+      if (!isMgr && rule.createdBy !== req.user!.userId) {
+        return {
+          error: 'You can only cancel recurring rules you personally created.',
+          status: 403 as const,
+        };
+      }
+      rule.isActive = false;
+      rule.status = 'CANCELLED';
+      rule.updatedAt = new Date().toISOString();
+      return { success: true, rule, status: 200 as const };
     });
     if ('error' in result) {
       res.status(result.status).json({ error: result.error });
       return;
     }
-    res.json({ success: true });
+    res.json({ success: true, rule: result.rule });
   }));
 
   app.post('/api/recurring-rules/run-rollover', requireAuth, requireManager, asyncHandler(async (req, res) => {
@@ -1050,6 +1353,7 @@ export function createApp(): Express {
   }));
 
   app.post('/api/tasks', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
     const {
       title,
       description,
@@ -1060,12 +1364,8 @@ export function createApp(): Express {
       dueDate,
       taskType,
       frequency,
-      weekdays,
-      monthlyDay,
-      customIntervalDays,
-      endDate,
       isLocked,
-    } = req.body ?? {};
+    } = body;
 
     const isMgr = req.user!.role === 'MANAGER';
     const settings = await getSettingsRecord();
@@ -1077,19 +1377,35 @@ export function createApp(): Express {
       res.status(400).json({ error: 'Task title is required.' });
       return;
     }
-    if (!VALID_PRIORITIES.includes(priority)) {
+    if (!VALID_PRIORITIES.includes(priority as TaskPriority)) {
       res.status(400).json({ error: 'Valid priority (URGENT, HIGH, MEDIUM, LOW) is required.' });
       return;
     }
 
-    const isRecurringRequest = taskType === 'RECURRING' || (frequency && frequency !== 'ONE_TIME');
-    if (!isMgr && isRecurringRequest) {
-      res.status(403).json({ error: 'Only Managers can create recurring task templates.' });
-      return;
-    }
-    if (!isMgr && isLocked) {
+    const isRecurringRequest = taskType === 'RECURRING' || (Boolean(frequency) && frequency !== 'ONE_TIME');
+    if (!isMgr && isLocked === true) {
       res.status(403).json({ error: 'Only Managers can lock tasks.' });
       return;
+    }
+
+    let parsedSchedule: NormalizedRecurrenceSchedule | null = null;
+    if (isRecurringRequest) {
+      const normalized = parseAndValidateRecurrenceSchedule(
+        {
+          ...body,
+          frequency:
+            typeof frequency === 'string' && VALID_FREQUENCIES.includes(frequency as TaskFrequency) && frequency !== 'ONE_TIME'
+              ? frequency
+              : 'DAILY',
+          startDate: effectiveStart,
+        },
+        effectiveStart
+      );
+      if (!normalized.ok) {
+        res.status(400).json({ error: normalized.error });
+        return;
+      }
+      parsedSchedule = normalized.schedule;
     }
 
     const targetAssignedTo = isMgr && typeof assignedTo === 'string' && assignedTo ? assignedTo : req.user!.userId;
@@ -1098,30 +1414,37 @@ export function createApp(): Express {
       const assignee = db.users.find((u) => u.userId === targetAssignedTo && u.isActive);
       if (!assignee) return { error: 'Assigned employee not found or inactive.', status: 404 as const };
 
-      const validCategory = db.categories.find((c) => c.categoryId === categoryId)
-        ? categoryId
-        : (db.categories[0]?.categoryId ?? 'cat_general');
+      const validCategory =
+        typeof categoryId === 'string' && db.categories.find((c) => c.categoryId === categoryId)
+          ? categoryId
+          : (db.categories[0]?.categoryId ?? 'cat_general');
       const now = new Date().toISOString();
 
-      if (isRecurringRequest) {
-        const recFreq = VALID_FREQUENCIES.includes(frequency) && frequency !== 'ONE_TIME' ? frequency : 'DAILY';
+      if (isRecurringRequest && parsedSchedule) {
+        const s = parsedSchedule;
         const rule: RecurringRule = {
           ruleId: makeId('rul'),
           title: title.trim().slice(0, 200),
           description: typeof description === 'string' ? description.trim().slice(0, 2000) : '',
           assignedTo: targetAssignedTo,
+          // Always set createdBy from authenticated server session.
           createdBy: req.user!.userId,
-          frequency: recFreq as RecurringRule['frequency'],
-          weekdays: Array.isArray(weekdays) ? weekdays.filter((w) => Number.isInteger(w) && w >= 0 && w <= 6) : [],
-          monthlyDay: typeof monthlyDay === 'number' ? Math.min(31, Math.max(1, monthlyDay)) : undefined,
-          customIntervalDays:
-            typeof customIntervalDays === 'number' ? Math.min(365, Math.max(1, customIntervalDays)) : undefined,
-          startDate: effectiveStart,
-          endDate: isValidDateString(endDate) ? endDate : undefined,
-          priority,
+          frequency: s.frequency,
+          weekdays: s.weekdays,
+          monthlyDay: s.monthlyDay,
+          monthlyMode: s.monthlyMode,
+          monthlyWeekOrdinal: s.monthlyWeekOrdinal,
+          monthlyWeekday: s.monthlyWeekday,
+          customUnit: s.customUnit,
+          customInterval: s.customInterval,
+          customIntervalDays: s.customIntervalDays,
+          startDate: s.startDate,
+          endDate: s.endDate,
+          priority: priority as TaskPriority,
           categoryId: validCategory,
-          isLocked: Boolean(isLocked),
+          isLocked: isMgr ? Boolean(isLocked) : false,
           isActive: true,
+          status: 'ACTIVE',
           createdAt: now,
           updatedAt: now,
         };
@@ -1142,7 +1465,7 @@ export function createApp(): Express {
         assignedTo: targetAssignedTo,
         createdBy: req.user!.userId,
         categoryId: validCategory,
-        priority,
+        priority: priority as TaskPriority,
         status: 'TO_DO',
         isRecurring: false,
         frequency: 'ONE_TIME',

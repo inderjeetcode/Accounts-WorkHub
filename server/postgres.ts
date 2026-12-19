@@ -146,6 +146,53 @@ export function setPostgresPoolForTests(pool: PgPoolLike | null): void {
   testPoolOverride = pool;
 }
 
+const recurringExtendedColumnsCache = new WeakMap<object, boolean>();
+
+export function resetRecurringSchemaCacheForTests(): void {
+  // Note: WeakMap entries are scoped per pool object; callers constructing a new pool get a fresh check.
+}
+
+const EXTENDED_RECURRING_COLUMNS = [
+  'monthly_mode',
+  'monthly_week_ordinal',
+  'monthly_weekday',
+  'custom_unit',
+  'custom_interval',
+  'recurrence_status',
+] as const;
+
+async function detectExtendedRecurringColumns(q: PgQueryable, cacheKey?: object): Promise<boolean> {
+  if (cacheKey && recurringExtendedColumnsCache.has(cacheKey)) {
+    return recurringExtendedColumnsCache.get(cacheKey)!;
+  }
+  const res = await q.query<{ column_name?: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'recurring_rules'`
+  );
+  // If a mock or minimal environment does not return any column rows, fall back to legacy 18-column SQL safely.
+  const present = new Set(res.rows.map((r) => String(r.column_name ?? '').toLowerCase()));
+  const hasAll = EXTENDED_RECURRING_COLUMNS.every((col) => present.has(col));
+  if (cacheKey) {
+    recurringExtendedColumnsCache.set(cacheKey, hasAll);
+  }
+  return hasAll;
+}
+
+function requiresExtendedRecurringColumns(data: Record<string, unknown>): boolean {
+  if (data.monthlyMode === 'WEEKDAY_PATTERN') return true;
+  if (data.frequency === 'CUSTOM') {
+    const unit = data.customUnit;
+    if (unit === 'MONTHS') return true;
+    if (unit === 'WEEKS') {
+      const interval = Number(data.customInterval ?? 1);
+      const weekdays = Array.isArray(data.weekdays) ? data.weekdays : [];
+      if (weekdays.length > 0 || interval * 7 > 365) return true;
+    }
+  }
+  return false;
+}
+
 export async function closeNeonPoolForTests(): Promise<void> {
   if (cachedPool) {
     await cachedPool.end().catch(() => {});
@@ -496,6 +543,8 @@ function mapRowToDoc(collection: CollectionName | 'sessions', row: Record<string
     case 'recurringRules': {
       const ruleId = String(row.rule_id);
       const weekdays = Array.isArray(row.weekdays) ? row.weekdays.map(Number) : [];
+      const hasStatus = row.recurrence_status !== undefined && row.recurrence_status !== null;
+      const isActive = Boolean(row.is_active);
       return {
         id: ruleId,
         data: stripUndefined({
@@ -508,16 +557,33 @@ function mapRowToDoc(collection: CollectionName | 'sessions', row: Record<string
           frequency: String(row.frequency),
           weekdays,
           monthlyDay: row.monthly_day !== null && row.monthly_day !== undefined ? Number(row.monthly_day) : undefined,
+          monthlyMode:
+            row.monthly_mode !== null && row.monthly_mode !== undefined ? String(row.monthly_mode) : undefined,
+          monthlyWeekOrdinal:
+            row.monthly_week_ordinal !== null && row.monthly_week_ordinal !== undefined
+              ? Number(row.monthly_week_ordinal)
+              : undefined,
+          monthlyWeekday:
+            row.monthly_weekday !== null && row.monthly_weekday !== undefined
+              ? Number(row.monthly_weekday)
+              : undefined,
           customIntervalDays:
             row.custom_interval_days !== null && row.custom_interval_days !== undefined
               ? Number(row.custom_interval_days)
+              : undefined,
+          customUnit:
+            row.custom_unit !== null && row.custom_unit !== undefined ? String(row.custom_unit) : undefined,
+          customInterval:
+            row.custom_interval !== null && row.custom_interval !== undefined
+              ? Number(row.custom_interval)
               : undefined,
           startDate: toDateString(row.start_date),
           endDate: row.end_date ? toDateString(row.end_date) : undefined,
           priority: String(row.priority),
           categoryId: String(row.category_id),
           isLocked: Boolean(row.is_locked),
-          isActive: Boolean(row.is_active),
+          isActive,
+          status: hasStatus ? String(row.recurrence_status) : isActive ? 'ACTIVE' : 'PAUSED',
           createdAt: toIsoString(row.created_at),
           updatedAt: toIsoString(row.updated_at),
         }),
@@ -666,6 +732,18 @@ const LIST_SQL: Record<CollectionName, string> = {
                   FROM notifications WHERE workspace_id = $1`,
 };
 
+const LIST_RECURRING_EXTENDED_SQL = `SELECT rule_id, workspace_id, title, description, assigned_to, created_by, frequency,
+                          weekdays, monthly_day, monthly_mode, monthly_week_ordinal, monthly_weekday,
+                          custom_interval_days, custom_unit, custom_interval, start_date, end_date, priority,
+                          category_id, is_locked, is_active, recurrence_status, created_at, updated_at
+                   FROM recurring_rules WHERE workspace_id = $1`;
+
+const GET_RECURRING_EXTENDED_SQL = `SELECT rule_id, workspace_id, title, description, assigned_to, created_by, frequency,
+                          weekdays, monthly_day, monthly_mode, monthly_week_ordinal, monthly_weekday,
+                          custom_interval_days, custom_unit, custom_interval, start_date, end_date, priority,
+                          category_id, is_locked, is_active, recurrence_status, created_at, updated_at
+                   FROM recurring_rules WHERE rule_id = $1`;
+
 const GET_SQL: Record<CollectionName | 'sessions', string> = {
   settings: `SELECT workspace_id, workspace_name, timezone, default_theme, auto_rollover_enabled, updated_at
              FROM settings WHERE workspace_id = $1`,
@@ -723,7 +801,8 @@ export async function upsertDocumentWithClient(
   client: PgQueryable,
   collection: CollectionName | 'sessions',
   id: string,
-  data: Record<string, unknown>
+  data: Record<string, unknown>,
+  options?: { extendedRecurring?: boolean }
 ): Promise<void> {
   const workspaceId = String(data.workspaceId || 'workhub_default');
 
@@ -853,14 +932,88 @@ export async function upsertDocumentWithClient(
       );
       return;
 
-    case 'recurringRules':
+    case 'recurringRules': {
+      const hasExtended =
+        options?.extendedRecurring !== undefined
+          ? options.extendedRecurring
+          : await detectExtendedRecurringColumns(client);
+      const effectiveIsActive =
+        data.status === 'PAUSED' || data.status === 'CANCELLED' ? false : Boolean(data.isActive ?? true);
+      const effectiveStatus =
+        data.status === 'ACTIVE' || data.status === 'PAUSED' || data.status === 'CANCELLED'
+          ? String(data.status)
+          : effectiveIsActive
+            ? 'ACTIVE'
+            : 'PAUSED';
+      const normalizedIntervalDays =
+        data.customIntervalDays !== undefined && data.customIntervalDays !== null
+          ? Number(data.customIntervalDays)
+          : data.frequency === 'CUSTOM' && data.customUnit === 'WEEKS'
+            ? Math.min(365, Math.max(1, Number(data.customInterval ?? 1) * 7))
+            : data.frequency === 'CUSTOM' && data.customUnit !== 'MONTHS'
+              ? Math.min(365, Math.max(1, Number(data.customInterval ?? 1)))
+              : null;
+
+      if (!hasExtended) {
+        if (requiresExtendedRecurringColumns(data)) {
+          throw new DatabaseConfigurationError(
+            'Database schema update required for monthly weekday patterns or custom week/month schedules. Apply db/migrations/002_extended_recurrence.sql to your Neon PostgreSQL database and retry.'
+          );
+        }
+        await client.query(
+          `INSERT INTO recurring_rules (
+             rule_id, workspace_id, title, description, assigned_to, created_by,
+             frequency, weekdays, monthly_day, custom_interval_days, start_date, end_date,
+             priority, category_id, is_locked, is_active, created_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::smallint[], $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+           ON CONFLICT (rule_id) DO UPDATE SET
+             title = EXCLUDED.title,
+             description = EXCLUDED.description,
+             assigned_to = EXCLUDED.assigned_to,
+             frequency = EXCLUDED.frequency,
+             weekdays = EXCLUDED.weekdays,
+             monthly_day = EXCLUDED.monthly_day,
+             custom_interval_days = EXCLUDED.custom_interval_days,
+             start_date = EXCLUDED.start_date,
+             end_date = EXCLUDED.end_date,
+             priority = EXCLUDED.priority,
+             category_id = EXCLUDED.category_id,
+             is_locked = EXCLUDED.is_locked,
+             is_active = EXCLUDED.is_active,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            id,
+            workspaceId,
+            String(data.title),
+            String(data.description ?? ''),
+            String(data.assignedTo),
+            String(data.createdBy),
+            String(data.frequency),
+            Array.isArray(data.weekdays) ? data.weekdays.map(Number) : [],
+            data.monthlyDay !== undefined && data.monthlyDay !== null ? Number(data.monthlyDay) : null,
+            normalizedIntervalDays,
+            String(data.startDate),
+            data.endDate ? String(data.endDate) : null,
+            String(data.priority),
+            String(data.categoryId),
+            Boolean(data.isLocked ?? false),
+            effectiveIsActive,
+            String(data.createdAt ?? new Date().toISOString()),
+            String(data.updatedAt ?? new Date().toISOString()),
+          ]
+        );
+        return;
+      }
+
       await client.query(
         `INSERT INTO recurring_rules (
            rule_id, workspace_id, title, description, assigned_to, created_by,
-           frequency, weekdays, monthly_day, custom_interval_days, start_date, end_date,
-           priority, category_id, is_locked, is_active, created_at, updated_at
+           frequency, weekdays, monthly_day, monthly_mode, monthly_week_ordinal, monthly_weekday,
+           custom_interval_days, custom_unit, custom_interval, start_date, end_date,
+           priority, category_id, is_locked, is_active, recurrence_status, created_at, updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::smallint[], $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::smallint[], $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
          ON CONFLICT (rule_id) DO UPDATE SET
            title = EXCLUDED.title,
            description = EXCLUDED.description,
@@ -868,13 +1021,19 @@ export async function upsertDocumentWithClient(
            frequency = EXCLUDED.frequency,
            weekdays = EXCLUDED.weekdays,
            monthly_day = EXCLUDED.monthly_day,
+           monthly_mode = EXCLUDED.monthly_mode,
+           monthly_week_ordinal = EXCLUDED.monthly_week_ordinal,
+           monthly_weekday = EXCLUDED.monthly_weekday,
            custom_interval_days = EXCLUDED.custom_interval_days,
+           custom_unit = EXCLUDED.custom_unit,
+           custom_interval = EXCLUDED.custom_interval,
            start_date = EXCLUDED.start_date,
            end_date = EXCLUDED.end_date,
            priority = EXCLUDED.priority,
            category_id = EXCLUDED.category_id,
            is_locked = EXCLUDED.is_locked,
            is_active = EXCLUDED.is_active,
+           recurrence_status = EXCLUDED.recurrence_status,
            updated_at = EXCLUDED.updated_at`,
         [
           id,
@@ -886,20 +1045,31 @@ export async function upsertDocumentWithClient(
           String(data.frequency),
           Array.isArray(data.weekdays) ? data.weekdays.map(Number) : [],
           data.monthlyDay !== undefined && data.monthlyDay !== null ? Number(data.monthlyDay) : null,
-          data.customIntervalDays !== undefined && data.customIntervalDays !== null
-            ? Number(data.customIntervalDays)
+          data.monthlyMode === 'WEEKDAY_PATTERN' ? 'WEEKDAY_PATTERN' : 'DAY_OF_MONTH',
+          data.monthlyWeekOrdinal !== undefined && data.monthlyWeekOrdinal !== null
+            ? Number(data.monthlyWeekOrdinal)
             : null,
+          data.monthlyWeekday !== undefined && data.monthlyWeekday !== null
+            ? Number(data.monthlyWeekday)
+            : null,
+          normalizedIntervalDays,
+          data.customUnit === 'WEEKS' || data.customUnit === 'MONTHS' ? String(data.customUnit) : 'DAYS',
+          data.customInterval !== undefined && data.customInterval !== null
+            ? Number(data.customInterval)
+            : normalizedIntervalDays,
           String(data.startDate),
           data.endDate ? String(data.endDate) : null,
           String(data.priority),
           String(data.categoryId),
           Boolean(data.isLocked ?? false),
-          Boolean(data.isActive ?? true),
+          effectiveIsActive,
+          effectiveStatus,
           String(data.createdAt ?? new Date().toISOString()),
           String(data.updatedAt ?? new Date().toISOString()),
         ]
       );
       return;
+    }
 
     case 'tasks':
       await client.query(
@@ -1150,8 +1320,14 @@ export function createPostgresDriver(options?: {
   const listCollectionWithQueryable = async (
     q: PgQueryable,
     collection: CollectionName,
-    workspaceId: string
+    workspaceId: string,
+    cacheKey?: object
   ): Promise<StoredDoc[]> => {
+    if (collection === 'recurringRules') {
+      const hasExtended = await detectExtendedRecurringColumns(q, cacheKey);
+      const res = await q.query(hasExtended ? LIST_RECURRING_EXTENDED_SQL : LIST_SQL.recurringRules, [workspaceId]);
+      return res.rows.map((r) => mapRowToDoc(collection, r));
+    }
     const res = await q.query(LIST_SQL[collection], [workspaceId]);
     return res.rows.map((r) => mapRowToDoc(collection, r));
   };
@@ -1164,7 +1340,8 @@ export function createPostgresDriver(options?: {
     },
     async listCollection(collection: CollectionName, workspaceId: string): Promise<StoredDoc[]> {
       try {
-        return await listCollectionWithQueryable(getPool(), collection, workspaceId);
+        const pool = getPool();
+        return await listCollectionWithQueryable(pool, collection, workspaceId, pool);
       } catch (err) {
         if (err instanceof DatabaseConfigurationError) throw err;
         const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
@@ -1173,7 +1350,14 @@ export function createPostgresDriver(options?: {
     },
     async getDocument(collection: CollectionName | 'sessions', id: string): Promise<Record<string, unknown> | null> {
       try {
-        const res = await getPool().query(GET_SQL[collection], [id]);
+        const pool = getPool();
+        if (collection === 'recurringRules') {
+          const hasExtended = await detectExtendedRecurringColumns(pool, pool);
+          const res = await pool.query(hasExtended ? GET_RECURRING_EXTENDED_SQL : GET_SQL.recurringRules, [id]);
+          if (res.rows.length === 0) return null;
+          return mapRowToDoc(collection, res.rows[0]).data;
+        }
+        const res = await pool.query(GET_SQL[collection], [id]);
         if (res.rows.length === 0) return null;
         return mapRowToDoc(collection, res.rows[0]).data;
       } catch (err) {
@@ -1188,7 +1372,10 @@ export function createPostgresDriver(options?: {
       data: Record<string, unknown>
     ): Promise<void> {
       try {
-        await upsertDocumentWithClient(getPool(), collection, id, data);
+        const pool = getPool();
+        const extendedRecurring =
+          collection === 'recurringRules' ? await detectExtendedRecurringColumns(pool, pool) : undefined;
+        await upsertDocumentWithClient(pool, collection, id, data, { extendedRecurring });
       } catch (err) {
         if (err instanceof DatabaseConfigurationError) throw err;
         const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
@@ -1211,13 +1398,15 @@ export function createPostgresDriver(options?: {
     ): Promise<T> {
       let client: PgPoolClient | null = null;
       try {
-        client = await getPool().connect();
+        const pool = getPool();
+        client = await pool.connect();
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [workspaceId]);
 
+        const extendedRecurring = await detectExtendedRecurringColumns(client, pool);
         const rawCollections = {} as Record<CollectionName, StoredDoc[]>;
         for (const col of ALL_COLLECTIONS) {
-          rawCollections[col] = await listCollectionWithQueryable(client, col, workspaceId);
+          rawCollections[col] = await listCollectionWithQueryable(client, col, workspaceId, pool);
         }
 
         const { state: baseState, initializedDefaults } = buildStateFromCollections(rawCollections, workspaceId);
@@ -1242,7 +1431,7 @@ export function createPostgresDriver(options?: {
 
         for (const op of ops) {
           if (op.type === 'set' && op.data) {
-            await upsertDocumentWithClient(client, op.collection, op.id, op.data);
+            await upsertDocumentWithClient(client, op.collection, op.id, op.data, { extendedRecurring });
           } else if (op.type === 'delete') {
             await client.query(DELETE_SQL[op.collection], [op.id]);
           }

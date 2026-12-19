@@ -12,12 +12,44 @@ import {
   clampMonthlyDay,
   daysBetween,
   getDateFromISOInTimezone,
+  getNthWeekdayOfMonth,
+  getStartOfWeekMonday,
   getTodayInTimezone,
   getWeekday,
 } from './dateUtils.ts';
 
 function makeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+}
+
+export function isRuleSchedulable(rule: RecurringRule): boolean {
+  if (!rule.isActive) return false;
+  if (rule.status === 'PAUSED' || rule.status === 'CANCELLED') return false;
+  return true;
+}
+
+export function normalizeWeekdays(raw: unknown, fallbackDate?: string): number[] {
+  const unique = Array.isArray(raw)
+    ? Array.from(new Set(raw.map(Number).filter((w) => Number.isInteger(w) && w >= 0 && w <= 6))).sort((a, b) => a - b)
+    : [];
+  if (unique.length > 0) return unique;
+  if (fallbackDate) return [getWeekday(fallbackDate)];
+  return [];
+}
+
+function getMonthlyCandidateForMonth(
+  rule: RecurringRule,
+  year: number,
+  month0: number
+): string | null {
+  const mode = rule.monthlyMode ?? 'DAY_OF_MONTH';
+  if (mode === 'WEEKDAY_PATTERN') {
+    const ordinal = rule.monthlyWeekOrdinal ?? 1;
+    const weekday = rule.monthlyWeekday ?? getWeekday(rule.startDate);
+    return getNthWeekdayOfMonth(year, month0, weekday, ordinal);
+  }
+  const targetDay = rule.monthlyDay ?? Number(rule.startDate.slice(8, 10));
+  return clampMonthlyDay(year, month0, targetDay);
 }
 
 export function appendActivityLog(
@@ -82,19 +114,15 @@ export function appendNotification(
  * anchored strictly to the rule's original schedule.
  */
 export function getNextScheduledDate(rule: RecurringRule, afterDateExclusive: string): string | null {
-  const anchor = afterDateExclusive < addDays(rule.startDate, -1)
-    ? addDays(rule.startDate, -1)
-    : afterDateExclusive;
+  const minAnchor = addDays(rule.startDate, -1);
+  const anchor = afterDateExclusive < minAnchor ? minAnchor : afterDateExclusive;
 
   let candidate: string | null = null;
 
   if (rule.frequency === 'DAILY') {
     candidate = addDays(anchor, 1);
   } else if (rule.frequency === 'WEEKLY') {
-    const allowedWeekdays =
-      Array.isArray(rule.weekdays) && rule.weekdays.length > 0
-        ? rule.weekdays
-        : [getWeekday(rule.startDate)];
+    const allowedWeekdays = normalizeWeekdays(rule.weekdays, rule.startDate);
     for (let offset = 1; offset <= 14; offset += 1) {
       const test = addDays(anchor, offset);
       if (allowedWeekdays.includes(getWeekday(test))) {
@@ -103,13 +131,12 @@ export function getNextScheduledDate(rule: RecurringRule, afterDateExclusive: st
       }
     }
   } else if (rule.frequency === 'MONTHLY') {
-    const targetDay = rule.monthlyDay ?? Number(rule.startDate.slice(8, 10));
     const [yStr, mStr] = anchor.split('-');
     let year = Number(yStr);
     let month0 = Number(mStr) - 1;
-    for (let step = 0; step < 24; step += 1) {
-      const test = clampMonthlyDay(year, month0, targetDay);
-      if (test > anchor) {
+    for (let step = 0; step < 36; step += 1) {
+      const test = getMonthlyCandidateForMonth(rule, year, month0);
+      if (test && test > anchor && test >= rule.startDate) {
         candidate = test;
         break;
       }
@@ -120,13 +147,57 @@ export function getNextScheduledDate(rule: RecurringRule, afterDateExclusive: st
       }
     }
   } else if (rule.frequency === 'CUSTOM') {
-    const interval = Math.max(1, rule.customIntervalDays ?? 1);
-    if (anchor < rule.startDate) {
-      candidate = rule.startDate;
-    } else {
-      const diff = daysBetween(rule.startDate, anchor);
-      const nextStep = Math.floor(diff / interval) + 1;
-      candidate = addDays(rule.startDate, nextStep * interval);
+    const unit = rule.customUnit ?? 'DAYS';
+    const interval = Math.max(1, Math.min(365, Math.floor(rule.customInterval ?? rule.customIntervalDays ?? 1)));
+
+    if (unit === 'DAYS') {
+      if (anchor < rule.startDate) {
+        candidate = rule.startDate;
+      } else {
+        const diff = daysBetween(rule.startDate, anchor);
+        const nextStep = Math.floor(diff / interval) + 1;
+        candidate = addDays(rule.startDate, nextStep * interval);
+      }
+    } else if (unit === 'WEEKS') {
+      const allowedWeekdays = normalizeWeekdays(rule.weekdays, rule.startDate);
+      const startWeekMonday = getStartOfWeekMonday(rule.startDate);
+      const anchorWeekMonday = getStartOfWeekMonday(anchor < rule.startDate ? rule.startDate : anchor);
+      const weeksDiff = Math.max(0, Math.floor(daysBetween(startWeekMonday, anchorWeekMonday) / 7));
+      let cycleIndex = Math.floor(weeksDiff / interval);
+
+      for (let cycleStep = 0; cycleStep < 52; cycleStep += 1) {
+        const weekMonday = addDays(startWeekMonday, (cycleIndex + cycleStep) * interval * 7);
+        const matchingDates: string[] = [];
+        for (let dayOffset = 0; dayOffset < 7; dayOffset += 1) {
+          const d = addDays(weekMonday, dayOffset);
+          if (allowedWeekdays.includes(getWeekday(d)) && d > anchor && d >= rule.startDate) {
+            matchingDates.push(d);
+          }
+        }
+        if (matchingDates.length > 0) {
+          matchingDates.sort();
+          candidate = matchingDates[0];
+          break;
+        }
+      }
+    } else if (unit === 'MONTHS') {
+      const startYear = Number(rule.startDate.slice(0, 4));
+      const startMonth0 = Number(rule.startDate.slice(5, 7)) - 1;
+      const anchorYear = Number(anchor.slice(0, 4));
+      const anchorMonth0 = Number(anchor.slice(5, 7)) - 1;
+      const monthDiff = Math.max(0, (anchorYear - startYear) * 12 + (anchorMonth0 - startMonth0));
+      const startCycle = Math.floor(monthDiff / interval);
+
+      for (let cycleStep = 0; cycleStep < 48; cycleStep += 1) {
+        const totalMonths = startYear * 12 + startMonth0 + (startCycle + cycleStep) * interval;
+        const year = Math.floor(totalMonths / 12);
+        const month0 = totalMonths % 12;
+        const test = getMonthlyCandidateForMonth(rule, year, month0);
+        if (test && test > anchor && test >= rule.startDate) {
+          candidate = test;
+          break;
+        }
+      }
     }
   }
 
@@ -150,7 +221,7 @@ export function spawnOccurrenceForRule(
   scheduledDate: string,
   nowISO = new Date().toISOString()
 ): { task: TaskItem; instance: TaskInstance } | null {
-  if (!rule.isActive) return null;
+  if (!isRuleSchedulable(rule)) return null;
   if (rule.endDate && scheduledDate > rule.endDate) return null;
 
   // Idempotency guard 1: never duplicate same (ruleId, scheduledDate)
@@ -248,7 +319,7 @@ export function scheduleNextAfterCompletion(
 ): TaskItem | null {
   if (!completedTask.isRecurring || !completedTask.recurringRuleId) return null;
   const rule = db.recurringRules.find((r) => r.ruleId === completedTask.recurringRuleId);
-  if (!rule || !rule.isActive) return null;
+  if (!rule || !isRuleSchedulable(rule)) return null;
 
   const tz = db.settings.timezone || DEFAULT_TIMEZONE;
   const today = todayOverride ?? getTodayInTimezone(tz);
@@ -373,7 +444,7 @@ export function runRecurrenceRollover(
 
   // 2. Ensure every active recurring rule with no open instance has its next scheduled occurrence
   for (const rule of db.recurringRules) {
-    if (!rule.isActive) continue;
+    if (!isRuleSchedulable(rule)) continue;
     const hasOpen = db.taskInstances.some(
       (i) => i.recurringRuleId === rule.ruleId && i.status !== 'COMPLETED'
     );

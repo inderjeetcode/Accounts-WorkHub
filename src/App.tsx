@@ -37,7 +37,7 @@ function WorkHubApp() {
     if (!user) return;
     if (
       user.role !== 'MANAGER' &&
-      ['team_tasks', 'recurring', 'employees', 'reports'].includes(activePage)
+      ['team_tasks', 'employees', 'reports'].includes(activePage)
     ) {
       setActivePage('dashboard');
     }
@@ -128,7 +128,7 @@ function WorkHubApp() {
           />
         )}
 
-        {activePage === 'recurring' && user.role === 'MANAGER' && (
+        {activePage === 'recurring' && (
           <RecurringTasksView refreshSignal={refreshSignal} onMutated={bumpRefresh} />
         )}
 

@@ -49,9 +49,43 @@ export function daysBetween(startDate: string, endDate: string): number {
   return Math.round((parseDateUTC(endDate).getTime() - parseDateUTC(startDate).getTime()) / msPerDay);
 }
 
+export function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+export function getLastDayOfMonth(year: number, monthIndex0: number): number {
+  return new Date(Date.UTC(year, monthIndex0 + 1, 0)).getUTCDate();
+}
+
 export function clampMonthlyDay(year: number, monthIndex0: number, targetDay: number): string {
-  const lastDayOfMonth = new Date(Date.UTC(year, monthIndex0 + 1, 0)).getUTCDate();
-  const day = Math.min(Math.max(1, targetDay), lastDayOfMonth);
+  const lastDayOfMonth = getLastDayOfMonth(year, monthIndex0);
+  const day = Math.min(Math.max(1, Math.floor(targetDay)), lastDayOfMonth);
+  return `${year}-${String(monthIndex0 + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Returns the YYYY-MM-DD for the nth (1..4) or last (-1) occurrence of `weekday` (0=Sun..6=Sat)
+ * in the given calendar month. Returns null if the requested occurrence does not exist in that month.
+ */
+export function getNthWeekdayOfMonth(
+  year: number,
+  monthIndex0: number,
+  weekday: number,
+  ordinal: number
+): string | null {
+  const safeWeekday = ((Math.floor(weekday) % 7) + 7) % 7;
+  const lastDay = getLastDayOfMonth(year, monthIndex0);
+  if (ordinal === -1) {
+    const lastDow = new Date(Date.UTC(year, monthIndex0, lastDay)).getUTCDay();
+    const diff = (lastDow - safeWeekday + 7) % 7;
+    const day = lastDay - diff;
+    return `${year}-${String(monthIndex0 + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+  if (ordinal < 1 || ordinal > 4) return null;
+  const firstDow = new Date(Date.UTC(year, monthIndex0, 1)).getUTCDay();
+  const firstMatch = 1 + ((safeWeekday - firstDow + 7) % 7);
+  const day = firstMatch + (ordinal - 1) * 7;
+  if (day > lastDay) return null;
   return `${year}-${String(monthIndex0 + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 

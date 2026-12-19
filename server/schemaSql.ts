@@ -90,13 +90,22 @@ CREATE TABLE IF NOT EXISTS recurring_rules (
   weekdays             SMALLINT[]   NOT NULL DEFAULT '{}'
                          CHECK (weekdays <@ ARRAY[0,1,2,3,4,5,6]::SMALLINT[]),
   monthly_day          SMALLINT     CHECK (monthly_day BETWEEN 1 AND 31),
+  monthly_mode         VARCHAR(20)  NOT NULL DEFAULT 'DAY_OF_MONTH'
+                         CHECK (monthly_mode IN ('DAY_OF_MONTH', 'WEEKDAY_PATTERN')),
+  monthly_week_ordinal SMALLINT     CHECK (monthly_week_ordinal IN (1, 2, 3, 4, -1)),
+  monthly_weekday      SMALLINT     CHECK (monthly_weekday BETWEEN 0 AND 6),
   custom_interval_days SMALLINT     CHECK (custom_interval_days BETWEEN 1 AND 365),
+  custom_unit          VARCHAR(12)  NOT NULL DEFAULT 'DAYS'
+                         CHECK (custom_unit IN ('DAYS', 'WEEKS', 'MONTHS')),
+  custom_interval      SMALLINT     CHECK (custom_interval BETWEEN 1 AND 365),
   start_date           DATE         NOT NULL,
   end_date             DATE,
   priority             VARCHAR(10)  NOT NULL CHECK (priority IN ('URGENT', 'HIGH', 'MEDIUM', 'LOW')),
   category_id          VARCHAR(128) NOT NULL REFERENCES categories(category_id) ON DELETE RESTRICT,
   is_locked            BOOLEAN      NOT NULL DEFAULT FALSE,
   is_active            BOOLEAN      NOT NULL DEFAULT TRUE,
+  recurrence_status    VARCHAR(16)  NOT NULL DEFAULT 'ACTIVE'
+                         CHECK (recurrence_status IN ('ACTIVE', 'PAUSED', 'CANCELLED')),
   created_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
   updated_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
   CHECK (end_date IS NULL OR end_date >= start_date)

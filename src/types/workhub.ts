@@ -3,6 +3,9 @@ export type TaskPriority = 'URGENT' | 'HIGH' | 'MEDIUM' | 'LOW';
 export type TaskStatus = 'TO_DO' | 'IN_PROGRESS' | 'COMPLETED';
 export type TaskFrequency = 'ONE_TIME' | 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
 export type RecurrenceFrequency = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM';
+export type MonthlyRecurrenceMode = 'DAY_OF_MONTH' | 'WEEKDAY_PATTERN';
+export type CustomRecurrenceUnit = 'DAYS' | 'WEEKS' | 'MONTHS';
+export type RecurrenceRuleStatus = 'ACTIVE' | 'PAUSED' | 'CANCELLED';
 export type ThemePreference = 'light' | 'dark';
 
 export interface UserProfile {
@@ -47,14 +50,20 @@ export interface RecurringRule {
   createdBy: string;
   frequency: RecurrenceFrequency;
   weekdays: number[]; // 0=Sun..6=Sat
-  monthlyDay?: number;
-  customIntervalDays?: number;
+  monthlyDay?: number; // 1..31 (DAY_OF_MONTH mode)
+  monthlyMode?: MonthlyRecurrenceMode; // default 'DAY_OF_MONTH'
+  monthlyWeekOrdinal?: number; // 1=First, 2=Second, 3=Third, 4=Fourth, -1=Last
+  monthlyWeekday?: number; // 0=Sun..6=Sat (WEEKDAY_PATTERN mode)
+  customIntervalDays?: number; // Backward-compatible interval in days (1..365)
+  customUnit?: CustomRecurrenceUnit; // default 'DAYS'
+  customInterval?: number; // >= 1 in customUnit (1..365)
   startDate: string; // YYYY-MM-DD
   endDate?: string; // YYYY-MM-DD
   priority: TaskPriority;
   categoryId: string;
   isLocked: boolean;
   isActive: boolean;
+  status?: RecurrenceRuleStatus; // 'ACTIVE' | 'PAUSED' | 'CANCELLED' (backward-compatible with isActive)
   createdAt: string;
   updatedAt: string;
 }

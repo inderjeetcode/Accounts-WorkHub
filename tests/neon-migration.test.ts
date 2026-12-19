@@ -174,6 +174,38 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
         if (upper.startsWith('SELECT CURRENT_DATABASE()')) {
           return { rows: [{ db: 'workhub', pg_version: 'PostgreSQL 16 (Neon Mock)' } as unknown as R], rowCount: 1 };
         }
+        if (upper.includes('FROM INFORMATION_SCHEMA.COLUMNS') && upper.includes('RECURRING_RULES')) {
+          const cols = [
+            'rule_id',
+            'workspace_id',
+            'title',
+            'description',
+            'assigned_to',
+            'created_by',
+            'frequency',
+            'weekdays',
+            'monthly_day',
+            'monthly_mode',
+            'monthly_week_ordinal',
+            'monthly_weekday',
+            'custom_interval_days',
+            'custom_unit',
+            'custom_interval',
+            'start_date',
+            'end_date',
+            'priority',
+            'category_id',
+            'is_locked',
+            'is_active',
+            'recurrence_status',
+            'created_at',
+            'updated_at',
+          ];
+          return {
+            rows: cols.map((column_name) => ({ column_name } as unknown as R)),
+            rowCount: cols.length,
+          };
+        }
         if (upper.startsWith('SELECT TO_REGCLASS')) {
           const row: Record<string, string | null> = {
             settings_tbl: createdTables.has('settings') ? 'settings' : null,
@@ -348,6 +380,62 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
           return { rows: [], rowCount: 1 };
         }
         if (upper.startsWith('INSERT INTO RECURRING_RULES ')) {
+          if (params.length >= 24) {
+            const [
+              rule_id,
+              workspace_id,
+              title,
+              description,
+              assigned_to,
+              created_by,
+              frequency,
+              weekdays,
+              monthly_day,
+              monthly_mode,
+              monthly_week_ordinal,
+              monthly_weekday,
+              custom_interval_days,
+              custom_unit,
+              custom_interval,
+              start_date,
+              end_date,
+              priority,
+              category_id,
+              is_locked,
+              is_active,
+              recurrence_status,
+              created_at,
+              updated_at,
+            ] = params;
+            const prev = t.recurring_rules.get(String(rule_id));
+            t.recurring_rules.set(String(rule_id), {
+              rule_id,
+              workspace_id,
+              title,
+              description,
+              assigned_to,
+              created_by,
+              frequency,
+              weekdays,
+              monthly_day,
+              monthly_mode,
+              monthly_week_ordinal,
+              monthly_weekday,
+              custom_interval_days,
+              custom_unit,
+              custom_interval,
+              start_date,
+              end_date,
+              priority,
+              category_id,
+              is_locked,
+              is_active,
+              recurrence_status,
+              created_at: prev ? prev.created_at : created_at,
+              updated_at,
+            });
+            return { rows: [], rowCount: 1 };
+          }
           const [
             rule_id,
             workspace_id,

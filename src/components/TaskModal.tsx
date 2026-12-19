@@ -3,6 +3,10 @@ import { Lock, Repeat, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import type { TaskPriority, TaskView } from '../types/workhub';
+import {
+  RecurrenceScheduleFields,
+  type RecurrenceScheduleState,
+} from './RecurrenceScheduleFields';
 
 interface TaskModalProps {
   open: boolean;
@@ -11,16 +15,6 @@ interface TaskModalProps {
   onSaved: () => void;
 }
 
-const WEEKDAYS = [
-  { val: 1, label: 'Mon' },
-  { val: 2, label: 'Tue' },
-  { val: 3, label: 'Wed' },
-  { val: 4, label: 'Thu' },
-  { val: 5, label: 'Fri' },
-  { val: 6, label: 'Sat' },
-  { val: 0, label: 'Sun' },
-];
-
 function todayISTString(): string {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Kolkata',
@@ -28,6 +22,21 @@ function todayISTString(): string {
     month: '2-digit',
     day: '2-digit',
   }).format(new Date());
+}
+
+function defaultSchedule(today: string): RecurrenceScheduleState {
+  return {
+    frequency: 'DAILY',
+    weekdays: [1],
+    monthlyMode: 'DAY_OF_MONTH',
+    monthlyDay: Number(today.slice(8, 10)) || 1,
+    monthlyWeekOrdinal: 1,
+    monthlyWeekday: 1,
+    customUnit: 'DAYS',
+    customInterval: 3,
+    startDate: today,
+    endDate: '',
+  };
 }
 
 export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose, onSaved }) => {
@@ -42,10 +51,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
   const [startDate, setStartDate] = useState(todayISTString());
   const [dueDate, setDueDate] = useState(todayISTString());
   const [taskType, setTaskType] = useState<'ONE_TIME' | 'RECURRING'>('ONE_TIME');
-  const [frequency, setFrequency] = useState<'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM'>('DAILY');
-  const [weekdays, setWeekdays] = useState<number[]>([1]);
-  const [monthlyDay, setMonthlyDay] = useState<number>(15);
-  const [customIntervalDays, setCustomIntervalDays] = useState<number>(3);
+  const [schedule, setSchedule] = useState<RecurrenceScheduleState>(() => defaultSchedule(todayISTString()));
   const [endDate, setEndDate] = useState('');
   const [isLocked, setIsLocked] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -79,22 +85,13 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
       setStartDate(today);
       setDueDate(today);
       setTaskType('ONE_TIME');
-      setFrequency('DAILY');
-      setWeekdays([1]);
-      setMonthlyDay(Number(today.slice(8, 10)));
-      setCustomIntervalDays(3);
+      setSchedule(defaultSchedule(today));
       setEndDate('');
       setIsLocked(false);
     }
   }, [open, editingTask, isManager, user, users, categories]);
 
   if (!open) return null;
-
-  const toggleWeekday = (d: number) => {
-    setWeekdays((prev) =>
-      prev.includes(d) ? (prev.length > 1 ? prev.filter((x) => x !== d) : prev) : [...prev, d]
-    );
-  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -107,6 +104,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
       setError('Due date cannot be earlier than start date.');
       return;
     }
+    if (!editingTask && taskType === 'RECURRING' && endDate && endDate < startDate) {
+      setError('End date must be on or after start date.');
+      return;
+    }
+
     setSaving(true);
     try {
       if (editingTask) {
@@ -121,6 +123,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
           isLocked: isManager ? isLocked : undefined,
         });
       } else {
+        const isRec = taskType === 'RECURRING';
+        const isMonthlyLike =
+          schedule.frequency === 'MONTHLY' ||
+          (schedule.frequency === 'CUSTOM' && schedule.customUnit === 'MONTHS');
+
         await api.createTask({
           title: title.trim(),
           description: description.trim(),
@@ -128,13 +135,38 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
           categoryId,
           priority,
           startDate,
-          dueDate: taskType === 'RECURRING' ? startDate : dueDate,
+          dueDate: isRec ? startDate : dueDate,
           taskType,
-          frequency: taskType === 'RECURRING' ? frequency : 'ONE_TIME',
-          weekdays: frequency === 'WEEKLY' ? weekdays : undefined,
-          monthlyDay: frequency === 'MONTHLY' ? monthlyDay : undefined,
-          customIntervalDays: frequency === 'CUSTOM' ? customIntervalDays : undefined,
-          endDate: taskType === 'RECURRING' && endDate ? endDate : undefined,
+          frequency: isRec ? schedule.frequency : 'ONE_TIME',
+          weekdays:
+            isRec &&
+            (schedule.frequency === 'WEEKLY' ||
+              (schedule.frequency === 'CUSTOM' && schedule.customUnit === 'WEEKS'))
+              ? schedule.weekdays
+              : undefined,
+          monthlyMode: isRec && isMonthlyLike ? schedule.monthlyMode : undefined,
+          monthlyDay:
+            isRec && isMonthlyLike && schedule.monthlyMode === 'DAY_OF_MONTH'
+              ? schedule.monthlyDay
+              : undefined,
+          monthlyWeekOrdinal:
+            isRec && isMonthlyLike && schedule.monthlyMode === 'WEEKDAY_PATTERN'
+              ? schedule.monthlyWeekOrdinal
+              : undefined,
+          monthlyWeekday:
+            isRec && isMonthlyLike && schedule.monthlyMode === 'WEEKDAY_PATTERN'
+              ? schedule.monthlyWeekday
+              : undefined,
+          customUnit: isRec && schedule.frequency === 'CUSTOM' ? schedule.customUnit : undefined,
+          customInterval:
+            isRec && schedule.frequency === 'CUSTOM' ? schedule.customInterval : undefined,
+          customIntervalDays:
+            isRec && schedule.frequency === 'CUSTOM' && schedule.customUnit === 'DAYS'
+              ? schedule.customInterval
+              : isRec && schedule.frequency === 'CUSTOM' && schedule.customUnit === 'WEEKS'
+                ? Math.min(365, schedule.customInterval * 7)
+                : undefined,
+          endDate: isRec && endDate ? endDate : undefined,
           isLocked: isManager ? isLocked : false,
         });
       }
@@ -157,8 +189,8 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
             </h3>
             <p className="text-xs text-[#85839A] dark:text-[#A3A0BC]">
               {isManager
-                ? 'Configure task schedule, priority, category, and lock controls.'
-                : 'Personal tasks are assigned to you and visible to your Manager.'}
+                ? 'Configure one-time or recurring schedule, priority, category, and lock controls.'
+                : 'Personal one-time or recurring tasks are assigned to you and visible to your Manager.'}
             </p>
           </div>
           <button
@@ -251,7 +283,7 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
               </select>
             </div>
 
-            {!editingTask && isManager && (
+            {!editingTask && (
               <div>
                 <label className="block text-xs font-semibold mb-1.5">Task Type</label>
                 <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48]">
@@ -290,7 +322,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
                 type="date"
                 required
                 value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setStartDate(val);
+                  setSchedule((prev) => ({ ...prev, startDate: val }));
+                }}
                 className="w-full px-3.5 py-2 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48] text-sm font-mono-num focus:outline-none focus:ring-2 focus:ring-[#6652ED]/30"
               />
             </div>
@@ -312,86 +348,27 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
                 <input
                   type="date"
                   value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setEndDate(val);
+                    setSchedule((prev) => ({ ...prev, endDate: val }));
+                  }}
                   className="w-full px-3.5 py-2 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48] text-sm font-mono-num focus:outline-none focus:ring-2 focus:ring-[#6652ED]/30"
                 />
               </div>
             )}
           </div>
 
-          {/* Recurrence configuration */}
-          {!editingTask && taskType === 'RECURRING' && isManager && (
-            <div className="p-4 rounded-xl bg-[#F5F2FF]/70 dark:bg-[#26233D]/60 border border-[#EAE7F7] dark:border-[#2E2B48] space-y-3">
-              <div>
-                <label className="block text-xs font-semibold mb-1.5">Recurrence Frequency</label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {(['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'] as const).map((freq) => (
-                    <button
-                      key={freq}
-                      type="button"
-                      onClick={() => setFrequency(freq)}
-                      className={`py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                        frequency === freq
-                          ? 'bg-[#6652ED] text-white border-[#6652ED]'
-                          : 'bg-white dark:bg-[#1C1A2E] border-[#EAE7F7] dark:border-[#2E2B48] text-[#54526D] dark:text-[#B3B0CA]'
-                      }`}
-                    >
-                      {freq.charAt(0) + freq.slice(1).toLowerCase()}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {frequency === 'WEEKLY' && (
-                <div>
-                  <label className="block text-xs font-semibold mb-1.5">Select Weekdays</label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {WEEKDAYS.map((w) => (
-                      <button
-                        key={w.val}
-                        type="button"
-                        onClick={() => toggleWeekday(w.val)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-medium border ${
-                          weekdays.includes(w.val)
-                            ? 'bg-[#6652ED] text-white border-[#6652ED]'
-                            : 'bg-white dark:bg-[#1C1A2E] border-[#EAE7F7] dark:border-[#2E2B48]'
-                        }`}
-                      >
-                        {w.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {frequency === 'MONTHLY' && (
-                <div>
-                  <label className="block text-xs font-semibold mb-1.5">Monthly Day (1–31)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={31}
-                    value={monthlyDay}
-                    onChange={(e) => setMonthlyDay(Number(e.target.value))}
-                    className="w-32 px-3 py-1.5 rounded-xl bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] text-sm font-mono-num"
-                  />
-                </div>
-              )}
-
-              {frequency === 'CUSTOM' && (
-                <div>
-                  <label className="block text-xs font-semibold mb-1.5">Repeat Every N Days</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={365}
-                    value={customIntervalDays}
-                    onChange={(e) => setCustomIntervalDays(Number(e.target.value))}
-                    className="w-32 px-3 py-1.5 rounded-xl bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] text-sm font-mono-num"
-                  />
-                </div>
-              )}
-            </div>
+          {!editingTask && taskType === 'RECURRING' && (
+            <RecurrenceScheduleFields
+              value={{ ...schedule, startDate, endDate }}
+              onChange={(next) => {
+                setSchedule(next);
+                setStartDate(next.startDate);
+                setEndDate(next.endDate);
+              }}
+              compact
+            />
           )}
 
           {isManager && (
