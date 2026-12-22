@@ -59,10 +59,18 @@ import {
   listWorkspaceUsers,
   mutateDb,
   readDb,
+  readExtendedDb,
   readMetadataState,
 } from './store.ts';
+import { registerExtendedRoutes } from './extendedRoutes.ts';
+import {
+  computeDeadlineFromDuration,
+  isValidTimeHHMM,
+  localDateTimeToISO,
+} from './taskTimeline.ts';
 import type {
   CustomRecurrenceUnit,
+  EstimatedDurationUnit,
   MonthlyRecurrenceMode,
   RecurrenceFrequency,
   RecurrenceRuleStatus,
@@ -1310,13 +1318,13 @@ export function createApp(): Express {
 
   // --- TASKS ---
   app.get('/api/tasks', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const db = await readDb();
+    const [db, ext] = await Promise.all([readDb(), readExtendedDb()]);
     const isMgr = req.user!.role === 'MANAGER';
     const rawTasks = isMgr
       ? db.tasks
       : db.tasks.filter((t) => t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId);
 
-    const enriched = enrichTasks(db, rawTasks, db.settings.timezone);
+    const enriched = enrichTasks(db, rawTasks, db.settings.timezone, { extensions: ext.taskExtensions });
 
     const preset = typeof req.query.dateRange === 'string' ? req.query.dateRange : undefined;
     const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
@@ -1458,6 +1466,44 @@ export function createApp(): Express {
       }
 
       const taskId = makeId('tsk');
+      const tz = db.settings.timezone || DEFAULT_TIMEZONE;
+      let estimatedDurationValue: number | undefined;
+      let estimatedDurationUnit: EstimatedDurationUnit | undefined;
+      const rawDurVal = Number(body.estimatedDurationValue);
+      const rawDurUnit = String(body.estimatedDurationUnit || '').toUpperCase();
+      if (
+        Number.isFinite(rawDurVal) &&
+        rawDurVal > 0 &&
+        (rawDurUnit === 'MINUTES' || rawDurUnit === 'HOURS' || rawDurUnit === 'DAYS')
+      ) {
+        estimatedDurationValue = Math.min(525600, Math.round(rawDurVal));
+        estimatedDurationUnit = rawDurUnit as EstimatedDurationUnit;
+      }
+
+      let resolvedDeadlineAt: string | undefined;
+      if (typeof body.deadlineAt === 'string' && !Number.isNaN(Date.parse(body.deadlineAt))) {
+        resolvedDeadlineAt = new Date(Date.parse(body.deadlineAt)).toISOString();
+      } else if (isValidTimeHHMM(body.deadlineTime)) {
+        resolvedDeadlineAt = localDateTimeToISO(effectiveDue, String(body.deadlineTime), tz);
+      } else if (estimatedDurationValue && estimatedDurationUnit) {
+        resolvedDeadlineAt = computeDeadlineFromDuration({
+          startDate: effectiveStart,
+          startTime: isValidTimeHHMM(body.estimatedStartTime) ? String(body.estimatedStartTime) : '09:00',
+          durationValue: estimatedDurationValue,
+          durationUnit: estimatedDurationUnit,
+          tz,
+        });
+      }
+
+      const finalDueDate = resolvedDeadlineAt
+        ? new Intl.DateTimeFormat('en-CA', {
+            timeZone: tz,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(new Date(resolvedDeadlineAt))
+        : effectiveDue;
+
       const task: TaskItem = {
         taskId,
         title: title.trim().slice(0, 200),
@@ -1471,9 +1517,13 @@ export function createApp(): Express {
         frequency: 'ONE_TIME',
         isLocked: isMgr ? Boolean(isLocked) : false,
         startDate: effectiveStart,
-        dueDate: effectiveDue,
-        originalDueDate: effectiveDue,
+        dueDate: finalDueDate,
+        originalDueDate: finalDueDate,
         carriedForwardCount: 0,
+        estimatedDurationValue,
+        estimatedDurationUnit,
+        originalDeadlineAt: resolvedDeadlineAt,
+        currentDeadlineAt: resolvedDeadlineAt,
         createdAt: now,
         updatedAt: now,
       };
@@ -1539,13 +1589,23 @@ export function createApp(): Express {
         }
       }
 
-      // Employees cannot reassign tasks or lock/unlock tasks
+      // Employees cannot reassign tasks, lock/unlock tasks, or directly mutate protected deadline/timeline fields
       if (!isMgr) {
         if (body.assignedTo !== undefined && body.assignedTo !== task.assignedTo) {
           return { error: 'Only Managers can reassign tasks.', status: 403 as const };
         }
         if (body.isLocked !== undefined && body.isLocked !== task.isLocked) {
           return { error: 'Only Managers can lock or unlock tasks.', status: 403 as const };
+        }
+        const protectedTimelineFields = ['originalDeadlineAt', 'currentDeadlineAt', 'actualStartAt'];
+        const tamperedTimeline = protectedTimelineFields.some(
+          (f) => body[f] !== undefined && body[f] !== (task as unknown as Record<string, unknown>)[f]
+        );
+        if (tamperedTimeline) {
+          return {
+            error: 'Use Start Work or Request Deadline Extension to update task timeline and deadlines.',
+            status: 403 as const,
+          };
         }
         if (task.createdBy !== req.user!.userId && !task.isLocked) {
           // Manager-assigned unlocked task: employee can update status, or only creator can edit personal details
@@ -1705,6 +1765,9 @@ export function createApp(): Express {
         }
 
         if (body.status === 'IN_PROGRESS') {
+          if (!task.actualStartAt) {
+            task.actualStartAt = now;
+          }
           appendActivityLog(db, {
             taskId,
             taskTitle: task.title,
@@ -1896,7 +1959,7 @@ export function createApp(): Express {
   }));
 
   app.get('/api/tasks/:taskId/details', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const db = await readDb();
+    const [db, ext] = await Promise.all([readDb(), readExtendedDb()]);
     const task = db.tasks.find((t) => t.taskId === req.params.taskId);
     if (!task) {
       res.status(404).json({ error: 'Task not found.' });
@@ -1907,7 +1970,10 @@ export function createApp(): Express {
       return;
     }
 
-    const enriched = enrichTasks(db, [task], db.settings.timezone)[0];
+    const extensionRequests = ext.taskExtensions
+      .filter((e) => e.taskId === task.taskId)
+      .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
+    const enriched = enrichTasks(db, [task], db.settings.timezone, { extensions: extensionRequests })[0];
     const comments = db.taskComments
       .filter((c) => c.taskId === task.taskId)
       .sort((a, b) => (a.createdAt > b.createdAt ? 1 : -1));
@@ -1918,7 +1984,7 @@ export function createApp(): Express {
       ? db.recurringRules.find((r) => r.ruleId === task.recurringRuleId) ?? null
       : null;
 
-    res.json({ task: enriched, comments, activity, rule });
+    res.json({ task: enriched, comments, activity, rule, extensionRequests });
   }));
 
   app.post('/api/tasks/:taskId/comments', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
@@ -2019,14 +2085,14 @@ export function createApp(): Express {
 
   // --- DASHBOARD, MIS, REPORTS & WORKSPACE BACKUP ---
   app.get('/api/dashboard', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const db = await readDb();
+    const [db, ext] = await Promise.all([readDb(), readExtendedDb()]);
     const isMgr = req.user!.role === 'MANAGER';
     const tz = db.settings.timezone || DEFAULT_TIMEZONE;
 
     const rawTasks = isMgr
       ? db.tasks
       : db.tasks.filter((t) => t.assignedTo === req.user!.userId || t.createdBy === req.user!.userId);
-    const enrichedAll = enrichTasks(db, rawTasks, tz);
+    const enrichedAll = enrichTasks(db, rawTasks, tz, { extensions: ext.taskExtensions });
 
     const preset = typeof req.query.dateRange === 'string' ? req.query.dateRange : undefined;
     const customStart = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
@@ -2297,6 +2363,9 @@ export function createApp(): Express {
     const logs = allLogs.slice(offsetNum, offsetNum + limitNum);
     res.json({ logs, total: allLogs.length, hasMore: offsetNum + limitNum < allLogs.length });
   }));
+
+  // Register Employee Responsibilities Management & Task Deadline Extension routes
+  registerExtendedRoutes(app, { requireAuth, requireManager });
 
   app.use('/api', (req, res) => {
     const targetPath = (req.originalUrl || req.url || req.path).split('?')[0];

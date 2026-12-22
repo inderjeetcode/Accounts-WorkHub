@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CalendarView } from './components/CalendarView';
 import { DashboardView } from './components/DashboardView';
+import { DeadlineExtensionsView } from './components/DeadlineExtensionsView';
 import { EmployeeModal } from './components/EmployeeModal';
 import { EmployeesView } from './components/EmployeesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -12,6 +13,8 @@ import { NotificationsView } from './components/NotificationsView';
 import { PerformanceMisView } from './components/PerformanceMisView';
 import { RecurringTasksView } from './components/RecurringTasksView';
 import { ReportsView } from './components/ReportsView';
+import { ResponsibilitiesView } from './components/ResponsibilitiesView';
+import { ResponsibilityComplianceView } from './components/ResponsibilityComplianceView';
 import { SettingsView } from './components/SettingsView';
 import { TaskDetailDrawer } from './components/TaskDetailDrawer';
 import { TaskModal } from './components/TaskModal';
@@ -37,7 +40,14 @@ function WorkHubApp() {
     if (!user) return;
     if (
       user.role !== 'MANAGER' &&
-      ['team_tasks', 'employees', 'reports'].includes(activePage)
+      [
+        'team_tasks',
+        'employees',
+        'reports',
+        'deadline_extensions',
+        'responsibility_reviews',
+        'responsibility_approvals',
+      ].includes(activePage)
     ) {
       setActivePage('dashboard');
     }
@@ -130,6 +140,38 @@ function WorkHubApp() {
 
         {activePage === 'recurring' && (
           <RecurringTasksView refreshSignal={refreshSignal} onMutated={bumpRefresh} />
+        )}
+
+        {activePage === 'deadline_extensions' && user.role === 'MANAGER' && (
+          <DeadlineExtensionsView
+            refreshSignal={refreshSignal}
+            onOpenTask={(id) => setSelectedTaskId(id)}
+            onMutated={bumpRefresh}
+          />
+        )}
+
+        {(activePage === 'responsibilities' ||
+          activePage === 'responsibility_history' ||
+          (user.role === 'MANAGER' &&
+            (activePage === 'responsibility_reviews' ||
+              activePage === 'responsibility_approvals'))) && (
+          <ResponsibilitiesView
+            mode={
+              activePage === 'responsibility_reviews'
+                ? 'reviews'
+                : activePage === 'responsibility_approvals'
+                  ? 'approvals'
+                  : activePage === 'responsibility_history'
+                    ? 'history'
+                    : 'main'
+            }
+            refreshSignal={refreshSignal}
+            onMutated={bumpRefresh}
+          />
+        )}
+
+        {activePage === 'responsibility_compliance' && (
+          <ResponsibilityComplianceView refreshSignal={refreshSignal} />
         )}
 
         {activePage === 'employees' && user.role === 'MANAGER' && (

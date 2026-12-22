@@ -91,6 +91,44 @@ export interface TaskItem {
   completedBy?: string;
   createdAt: string;
   updatedAt: string;
+  // Optional Task Timeline & Deadline Tracking fields (additive, backward-compatible)
+  actualStartAt?: string;
+  estimatedDurationValue?: number;
+  estimatedDurationUnit?: EstimatedDurationUnit;
+  originalDeadlineAt?: string;
+  currentDeadlineAt?: string;
+}
+
+export type EstimatedDurationUnit = 'MINUTES' | 'HOURS' | 'DAYS';
+
+export type DeadlineStatus =
+  | 'NOT_STARTED'
+  | 'IN_PROGRESS'
+  | 'DUE_TODAY'
+  | 'DUE_SOON'
+  | 'OVERDUE'
+  | 'COMPLETED_ON_TIME'
+  | 'COMPLETED_LATE';
+
+export interface TaskTimelineMetrics {
+  hasDeadline: boolean;
+  deadlineStatus: DeadlineStatus;
+  originalDeadlineAt: string | null;
+  currentDeadlineAt: string | null;
+  actualStartAt: string | null;
+  completedAt: string | null;
+  remainingMs: number | null;
+  elapsedMs: number | null;
+  delayMs: number | null;
+  actualWorkDurationMs: number | null;
+  estimatedDurationLabel: string | null;
+  isDueToday: boolean;
+  isDueSoon: boolean;
+  isOverdue: boolean;
+  isCompletedOnTime: boolean;
+  isCompletedLate: boolean;
+  extensionCount: number;
+  hasPendingExtension: boolean;
 }
 
 export interface TaskView extends TaskItem {
@@ -103,6 +141,8 @@ export interface TaskView extends TaskItem {
   isOverdue: boolean;
   isCarriedForward: boolean;
   commentsCount: number;
+  deadlineStatus?: DeadlineStatus;
+  timeline?: TaskTimelineMetrics;
 }
 
 export interface TaskInstance {
@@ -145,7 +185,11 @@ export type ActivityAction =
   | 'TASK_COMPLETED'
   | 'TASK_REOPENED'
   | 'TASK_RESCHEDULED'
-  | 'TASK_DELETED';
+  | 'TASK_DELETED'
+  | 'DEADLINE_EXTENSION_REQUESTED'
+  | 'DEADLINE_EXTENSION_APPROVED'
+  | 'DEADLINE_EXTENSION_REJECTED'
+  | 'DEADLINE_EXTENDED_BY_MANAGER';
 
 export interface ActivityLog {
   logId: string;
@@ -159,20 +203,42 @@ export interface ActivityLog {
   timestamp: string;
 }
 
+export type NotificationType =
+  | 'TASK_ASSIGNED'
+  | 'PRIORITY_CHANGED'
+  | 'DUE_DATE_CHANGED'
+  | 'TASK_OVERDUE'
+  | 'TASK_CARRIED_FORWARD'
+  | 'COMMENT_ADDED'
+  | 'TASK_COMPLETED'
+  | 'TASK_REASSIGNED'
+  | 'TASK_DUE_SOON'
+  | 'TASK_DUE_TOMORROW'
+  | 'TASK_DUE_TODAY'
+  | 'TASK_UNSTARTED_WARNING'
+  | 'EXTENSION_REQUESTED'
+  | 'EXTENSION_APPROVED'
+  | 'EXTENSION_REJECTED'
+  | 'DEADLINE_EXTENDED'
+  | 'RESP_ASSIGNED'
+  | 'RESP_SELF_ADDED_SUBMITTED'
+  | 'RESP_PROPOSAL_APPROVED'
+  | 'RESP_PROPOSAL_REJECTED'
+  | 'RESP_CHANGES_REQUESTED'
+  | 'RESP_CYCLE_CREATED'
+  | 'RESP_DUE_SOON'
+  | 'RESP_DUE_TODAY'
+  | 'RESP_OVERDUE'
+  | 'RESP_SUBMITTED_FOR_APPROVAL'
+  | 'RESP_COMPLETION_APPROVED'
+  | 'RESP_COMPLETION_REJECTED';
+
 export interface AppNotification {
   notificationId: string;
   userId: string;
   title: string;
   message: string;
-  type:
-    | 'TASK_ASSIGNED'
-    | 'PRIORITY_CHANGED'
-    | 'DUE_DATE_CHANGED'
-    | 'TASK_OVERDUE'
-    | 'TASK_CARRIED_FORWARD'
-    | 'COMMENT_ADDED'
-    | 'TASK_COMPLETED'
-    | 'TASK_REASSIGNED';
+  type: NotificationType;
   taskId?: string;
   isRead: boolean;
   createdAt: string;
@@ -213,6 +279,13 @@ export interface DashboardKPIs {
   activeEmployees: number;
   completionRate: number;
   onTimeRate: number;
+  // Optional Task Timeline & Deadline Tracking KPIs
+  notStartedTasks?: number;
+  dueTodayTasks?: number;
+  dueSoonTasks?: number;
+  completedOnTimeTasks?: number;
+  completedLateTasks?: number;
+  pendingExtensionRequests?: number;
 }
 
 export interface PerformanceChartPoint {
@@ -349,4 +422,281 @@ export interface BackupRestoreResponse {
     totalRecordsAfterRestore: number;
   };
 }
+
+// =============================================================================
+// Task Deadline Extension Requests
+// =============================================================================
+export type DeadlineExtensionEntryType = 'EMPLOYEE_REQUEST' | 'MANAGER_DIRECT';
+export type DeadlineExtensionStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'MANAGER_DIRECT';
+
+export interface TaskDeadlineExtensionRequest {
+  requestId: string;
+  taskId: string;
+  taskTitle?: string;
+  requestedBy: string;
+  requestedByName: string;
+  entryType: DeadlineExtensionEntryType;
+  previousDeadlineAt: string;
+  requestedDeadlineAt: string;
+  approvedDeadlineAt?: string;
+  reason: string;
+  status: DeadlineExtensionStatus;
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewComment?: string;
+  attachmentId?: string;
+  attachmentFilename?: string;
+  createdAt: string;
+  reviewedAt?: string;
+}
+
+// =============================================================================
+// Employee Responsibilities Management
+// =============================================================================
+export type ResponsibilityOrigin = 'MANAGER_ASSIGNED' | 'SELF_ADDED';
+export type ResponsibilityApprovalStatus =
+  | 'APPROVED'
+  | 'PENDING_MANAGER_REVIEW'
+  | 'REJECTED'
+  | 'CHANGES_REQUESTED';
+export type ResponsibilityFrequency =
+  | 'DAILY'
+  | 'WEEKLY'
+  | 'MONTHLY'
+  | 'QUARTERLY'
+  | 'HALF_YEARLY'
+  | 'YEARLY'
+  | 'CUSTOM';
+export type ResponsibilityMonthlyMode = 'DAY_OF_MONTH' | 'LAST_DAY';
+export type ResponsibilityPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+export type ResponsibilityCycleStatus =
+  | 'PENDING'
+  | 'SUBMITTED_FOR_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'OVERDUE';
+export type ProofStorageProvider = 'LOCAL_CONFINED' | 'S3_COMPATIBLE';
+export type AttachmentEntityType = 'RESPONSIBILITY_SUBMISSION' | 'TASK_EXTENSION_REQUEST';
+
+export interface ResponsibilityItem {
+  responsibilityId: string;
+  title: string;
+  description: string;
+  instructions: string;
+  departmentId: string;
+  categoryId: string;
+  origin: ResponsibilityOrigin;
+  approvalStatus: ResponsibilityApprovalStatus;
+  createdBy: string;
+  createdByRole: UserRole;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  reviewComment?: string;
+  frequency: ResponsibilityFrequency;
+  weekdays: number[];
+  monthlyMode: ResponsibilityMonthlyMode;
+  monthlyDay?: number;
+  customIntervalDays?: number;
+  deadlineTime: string; // HH:mm in Asia/Kolkata
+  isMandatory: boolean;
+  proofRequired: boolean;
+  priority: ResponsibilityPriority;
+  effectiveFrom: string; // YYYY-MM-DD
+  effectiveUntil?: string; // YYYY-MM-DD
+  isActive: boolean;
+  deactivatedAt?: string;
+  deactivatedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResponsibilityAssignment {
+  assignmentId: string;
+  responsibilityId: string;
+  employeeId: string;
+  assignedBy: string;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResponsibilityCycle {
+  cycleId: string;
+  responsibilityId: string;
+  assignmentId: string;
+  employeeId: string;
+  departmentId: string;
+  periodKey: string;
+  periodLabel: string;
+  cycleStartDate: string;
+  cycleEndDate: string;
+  dueDate: string;
+  dueAt: string;
+  isMandatory: boolean;
+  proofRequired: boolean;
+  status: ResponsibilityCycleStatus;
+  latestSubmissionId?: string;
+  latestAttachmentId?: string;
+  submissionCount: number;
+  submittedAt?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  rejectedBy?: string;
+  rejectedAt?: string;
+  rejectionReason?: string;
+  wasOverdueBeforeDone: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResponsibilitySubmission {
+  submissionId: string;
+  cycleId: string;
+  responsibilityId: string;
+  employeeId: string;
+  attemptNumber: number;
+  completionNotes: string;
+  attachmentId?: string;
+  status: 'SUBMITTED' | 'APPROVED' | 'REJECTED';
+  reviewedBy?: string;
+  reviewedByName?: string;
+  reviewComment?: string;
+  submittedAt: string;
+  reviewedAt?: string;
+}
+
+export interface ResponsibilityAttachment {
+  attachmentId: string;
+  entityType: AttachmentEntityType;
+  entityId: string;
+  storageProvider: ProofStorageProvider;
+  storageKey: string;
+  originalFilename: string;
+  mimeType: string;
+  byteSize: number;
+  sha256Hash: string;
+  uploadedBy: string;
+  uploadedAt: string;
+}
+
+export interface ResponsibilityAuditLog {
+  auditId: string;
+  responsibilityId?: string;
+  cycleId?: string;
+  actorUserId: string;
+  actorName: string;
+  actorRole: UserRole;
+  action: string;
+  details: string;
+  occurredAt: string;
+}
+
+export interface ResponsibilityView extends ResponsibilityItem {
+  departmentName: string;
+  categoryName: string;
+  categoryColor: string;
+  createdByName: string;
+  reviewedByName?: string;
+  assignedEmployees: Array<{ userId: string; fullName: string; departmentId: string; isActive: boolean }>;
+  pendingCyclesCount: number;
+  overdueCyclesCount: number;
+  approvedCyclesCount: number;
+}
+
+export interface ResponsibilityCycleView extends ResponsibilityCycle {
+  responsibilityTitle: string;
+  responsibilityDescription: string;
+  instructions: string;
+  origin: ResponsibilityOrigin;
+  frequency: ResponsibilityFrequency;
+  priority: ResponsibilityPriority;
+  categoryName: string;
+  categoryColor: string;
+  departmentName: string;
+  employeeName: string;
+  approvedByName?: string;
+  rejectedByName?: string;
+  isDueToday: boolean;
+  isDueSoon: boolean;
+  isOverdue: boolean;
+  submissions: Array<
+    ResponsibilitySubmission & {
+      attachment?: {
+        attachmentId: string;
+        originalFilename: string;
+        mimeType: string;
+        byteSize: number;
+        uploadedAt: string;
+      } | null;
+    }
+  >;
+}
+
+export interface ComplianceSummary {
+  totalDueMandatory: number;
+  approvedMandatory: number;
+  rejectedMandatory: number;
+  submittedMandatory: number;
+  pendingMandatory: number;
+  overdueMandatory: number;
+  totalOptionalDue: number;
+  approvedOptional: number;
+  excludedFutureCycles: number;
+  compliancePercent: number;
+}
+
+export interface EmployeeComplianceRow extends ComplianceSummary {
+  employeeId: string;
+  employeeName: string;
+  departmentId: string;
+  departmentName: string;
+}
+
+export interface DepartmentComplianceRow extends ComplianceSummary {
+  departmentId: string;
+  departmentName: string;
+  employeeCount: number;
+}
+
+export interface ComplianceReportResponse {
+  month: number;
+  year: number;
+  periodStart: string;
+  periodEnd: string;
+  timezone: string;
+  overall: ComplianceSummary;
+  byEmployee: EmployeeComplianceRow[];
+  byDepartment: DepartmentComplianceRow[];
+}
+
+export interface ResponsibilityDashboardSummary {
+  myResponsibilities: number;
+  managerAssigned: number;
+  selfAdded: number;
+  pendingManagerReview: number;
+  active: number;
+  mandatory: number;
+  optional: number;
+  dueToday: number;
+  dueSoon: number;
+  pending: number;
+  submittedForApproval: number;
+  approved: number;
+  rejected: number;
+  overdue: number;
+  compliancePercent: number;
+  selfAddedReviewQueueCount: number;
+  completionApprovalQueueCount: number;
+}
+
+export interface WorkHubExtendedData {
+  responsibilities: ResponsibilityItem[];
+  assignments: ResponsibilityAssignment[];
+  cycles: ResponsibilityCycle[];
+  submissions: ResponsibilitySubmission[];
+  attachments: ResponsibilityAttachment[];
+  auditLogs: ResponsibilityAuditLog[];
+  taskExtensions: TaskDeadlineExtensionRequest[];
+}
+
 

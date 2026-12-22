@@ -312,25 +312,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
 
       {/* Secondary Metrics Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
         {[
+          { label: 'Not Started', value: kpis?.notStartedTasks ?? 0 },
+          { label: 'Due Today', value: kpis?.dueTodayTasks ?? 0 },
+          { label: 'Due Soon', value: kpis?.dueSoonTasks ?? 0 },
+          { label: 'On Time', value: kpis?.completedOnTimeTasks ?? 0 },
+          { label: 'Completed Late', value: kpis?.completedLateTasks ?? 0 },
           isManager
-            ? { label: 'Active Employees', value: kpis?.activeEmployees ?? 0 }
+            ? { label: 'Ext. Requests', value: kpis?.pendingExtensionRequests ?? 0, nav: 'deadline_extensions' as const }
             : { label: 'Carried Forward', value: kpis?.carriedForwardTasks ?? 0 },
-          { label: 'In Progress', value: kpis?.inProgressTasks ?? 0 },
-          { label: 'Pending (To Do)', value: kpis?.pendingTasks ?? 0 },
-          { label: "Today's Completed", value: kpis?.todaysCompleted ?? 0 },
-          { label: 'Completion Rate', value: `${kpis?.completionRate ?? 0}%` },
         ].map((stat) => (
-          <div
+          <button
             key={stat.label}
-            className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-xl px-4 py-3 flex items-center justify-between"
+            type="button"
+            onClick={() => {
+              if ('nav' in stat && stat.nav) onNavigate(stat.nav);
+            }}
+            className={`bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-xl px-4 py-3 flex items-center justify-between text-left ${
+              'nav' in stat && stat.nav ? 'hover:border-[#6652ED]/50 cursor-pointer' : 'cursor-default'
+            }`}
           >
             <span className="text-xs text-[#85839A] dark:text-[#A3A0BC] truncate">{stat.label}</span>
             <span className="font-mono-num text-sm font-bold text-[#25243A] dark:text-[#F4F3FF]">
               {stat.value}
             </span>
-          </div>
+          </button>
         ))}
       </div>
 

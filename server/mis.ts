@@ -18,6 +18,8 @@ import {
   getStartOfWeekMonday,
   getTodayInTimezone,
 } from './dateUtils.ts';
+import type { TaskDeadlineExtensionRequest } from '../src/types/workhub.ts';
+import { computeTaskDeadlineMetrics } from './taskTimeline.ts';
 
 const PRIORITY_RANK: Record<TaskPriority, number> = {
   URGENT: 0,
@@ -63,14 +65,24 @@ export function resolveDatePreset(
   }
 }
 
-export function enrichTasks(db: DatabaseState, tasks: TaskItem[], tz = DEFAULT_TIMEZONE): TaskView[] {
-  const today = getTodayInTimezone(tz);
+export function enrichTasks(
+  db: DatabaseState,
+  tasks: TaskItem[],
+  tz = DEFAULT_TIMEZONE,
+  options?: { extensions?: TaskDeadlineExtensionRequest[]; now?: Date }
+): TaskView[] {
   const userMap = new Map(db.users.map((u) => [u.userId, u]));
   const catMap = new Map(db.categories.map((c) => [c.categoryId, c]));
   const deptMap = new Map(db.departments.map((d) => [d.departmentId, d]));
   const commentCounts = new Map<string, number>();
   for (const c of db.taskComments) {
     commentCounts.set(c.taskId, (commentCounts.get(c.taskId) ?? 0) + 1);
+  }
+  const extsByTask = new Map<string, TaskDeadlineExtensionRequest[]>();
+  for (const ext of options?.extensions ?? []) {
+    const arr = extsByTask.get(ext.taskId) ?? [];
+    arr.push(ext);
+    extsByTask.set(ext.taskId, arr);
   }
 
   return tasks
@@ -79,7 +91,11 @@ export function enrichTasks(db: DatabaseState, tasks: TaskItem[], tz = DEFAULT_T
       const creator = userMap.get(t.createdBy);
       const category = catMap.get(t.categoryId);
       const dept = assignee ? deptMap.get(assignee.departmentId) : undefined;
-      const isOverdue = t.status !== 'COMPLETED' && t.dueDate < today;
+      const timeline = computeTaskDeadlineMetrics(t, {
+        tz,
+        now: options?.now,
+        extensions: extsByTask.get(t.taskId) ?? [],
+      });
       return {
         ...t,
         assignedToName: assignee?.fullName ?? 'Unknown Employee',
@@ -88,9 +104,11 @@ export function enrichTasks(db: DatabaseState, tasks: TaskItem[], tz = DEFAULT_T
         categoryColor: category?.color ?? '#6652ED',
         departmentId: assignee?.departmentId ?? '',
         departmentName: dept?.name ?? 'Accounts',
-        isOverdue,
+        isOverdue: timeline.isOverdue,
         isCarriedForward: t.carriedForwardCount > 0,
         commentsCount: commentCounts.get(t.taskId) ?? 0,
+        deadlineStatus: timeline.deadlineStatus,
+        timeline,
       };
     })
     .sort((a, b) => {
@@ -153,6 +171,12 @@ export function filterTasksForQuery(
     switch (params.tab) {
       case 'today':
         return t.dueDate === today;
+      case 'due_today':
+        return Boolean(t.timeline?.isDueToday ?? (t.dueDate === today && t.status !== 'COMPLETED'));
+      case 'due_soon':
+        return Boolean(t.timeline?.isDueSoon);
+      case 'not_started':
+        return t.status === 'TO_DO' && !t.actualStartAt;
       case 'upcoming':
         return t.dueDate > today && t.status !== 'COMPLETED';
       case 'pending':
@@ -163,6 +187,10 @@ export function filterTasksForQuery(
         return t.isOverdue;
       case 'completed':
         return t.status === 'COMPLETED';
+      case 'completed_on_time':
+        return t.status === 'COMPLETED' && Boolean(t.timeline?.isCompletedOnTime);
+      case 'completed_late':
+        return t.status === 'COMPLETED' && Boolean(t.timeline?.isCompletedLate);
       case 'recurring':
         return t.isRecurring;
       case 'one_time':
@@ -201,6 +229,13 @@ export function computeDashboardKPIs(
     (t) => t.completedAt && getDateFromISOInTimezone(t.completedAt, tz) <= t.originalDueDate
   ).length;
 
+  const notStartedTasks = tasks.filter((t) => t.status === 'TO_DO' && !t.actualStartAt).length;
+  const dueTodayTasks = tasks.filter((t) => t.timeline?.isDueToday ?? (t.status !== 'COMPLETED' && t.dueDate === today)).length;
+  const dueSoonTasks = tasks.filter((t) => Boolean(t.timeline?.isDueSoon)).length;
+  const completedOnTimeTasks = completed.filter((t) => Boolean(t.timeline?.isCompletedOnTime)).length;
+  const completedLateTasks = completed.filter((t) => Boolean(t.timeline?.isCompletedLate)).length;
+  const pendingExtensionRequests = tasks.filter((t) => Boolean(t.timeline?.hasPendingExtension)).length;
+
   return {
     totalTasks,
     completedTasks,
@@ -214,6 +249,12 @@ export function computeDashboardKPIs(
     activeEmployees,
     completionRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0,
     onTimeRate: completedTasks > 0 ? Math.round((onTimeCount / completedTasks) * 100) : 0,
+    notStartedTasks,
+    dueTodayTasks,
+    dueSoonTasks,
+    completedOnTimeTasks,
+    completedLateTasks,
+    pendingExtensionRequests,
   };
 }
 

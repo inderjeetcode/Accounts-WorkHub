@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Lock, Repeat, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
-import type { TaskPriority, TaskView } from '../types/workhub';
+import type { EstimatedDurationUnit, TaskPriority, TaskView } from '../types/workhub';
 import {
   RecurrenceScheduleFields,
   type RecurrenceScheduleState,
@@ -53,6 +53,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
   const [taskType, setTaskType] = useState<'ONE_TIME' | 'RECURRING'>('ONE_TIME');
   const [schedule, setSchedule] = useState<RecurrenceScheduleState>(() => defaultSchedule(todayISTString()));
   const [endDate, setEndDate] = useState('');
+  const [deadlineTime, setDeadlineTime] = useState('18:00');
+  const [useEstimatedDuration, setUseEstimatedDuration] = useState(false);
+  const [durationPreset, setDurationPreset] = useState<string>('3');
+  const [customDurationValue, setCustomDurationValue] = useState<string>('4');
+  const [customDurationUnit, setCustomDurationUnit] = useState<EstimatedDurationUnit>('DAYS');
   const [isLocked, setIsLocked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -87,6 +92,11 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
       setTaskType('ONE_TIME');
       setSchedule(defaultSchedule(today));
       setEndDate('');
+      setDeadlineTime('18:00');
+      setUseEstimatedDuration(false);
+      setDurationPreset('3');
+      setCustomDurationValue('4');
+      setCustomDurationUnit('DAYS');
       setIsLocked(false);
     }
   }, [open, editingTask, isManager, user, users, categories]);
@@ -168,6 +178,20 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
                 : undefined,
           endDate: isRec && endDate ? endDate : undefined,
           isLocked: isManager ? isLocked : false,
+          deadlineTime: !isRec && deadlineTime ? deadlineTime : undefined,
+          estimatedDurationValue:
+            !isRec && useEstimatedDuration
+              ? durationPreset === 'custom'
+                ? Math.max(1, Number(customDurationValue) || 1)
+                : Number(durationPreset)
+              : undefined,
+          estimatedDurationUnit:
+            !isRec && useEstimatedDuration
+              ? durationPreset === 'custom'
+                ? customDurationUnit
+                : 'DAYS'
+              : undefined,
+          estimatedStartTime: !isRec && useEstimatedDuration ? '09:00' : undefined,
         });
       }
       onSaved();
@@ -358,6 +382,80 @@ export const TaskModal: React.FC<TaskModalProps> = ({ open, editingTask, onClose
               </div>
             )}
           </div>
+
+          {!editingTask && taskType === 'ONE_TIME' && (
+            <div className="p-3.5 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48] space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5">Deadline Time (IST)</label>
+                  <input
+                    type="time"
+                    value={deadlineTime}
+                    onChange={(e) => setDeadlineTime(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs font-mono-num focus:outline-none focus:ring-2 focus:ring-[#6652ED]/30"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer pb-2">
+                  <input
+                    type="checkbox"
+                    checked={useEstimatedDuration}
+                    onChange={(e) => setUseEstimatedDuration(e.target.checked)}
+                    className="rounded border-[#85839A] text-[#6652ED] focus:ring-[#6652ED]"
+                  />
+                  Set Estimated Duration
+                </label>
+              </div>
+              {useEstimatedDuration && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <select
+                    value={durationPreset}
+                    onChange={(e) => setDurationPreset(e.target.value)}
+                    aria-label="Estimated duration preset"
+                    className="px-3 py-2 rounded-xl bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs focus:outline-none focus:ring-2 focus:ring-[#6652ED]/30"
+                  >
+                    {['1', '2', '3', '5', '7', '10', '15', '30'].map((d) => (
+                      <option key={d} value={d}>
+                        {d} {d === '1' ? 'Day' : 'Days'}
+                      </option>
+                    ))}
+                    <option value="custom">Custom...</option>
+                  </select>
+                  {durationPreset === 'custom' && (
+                    <>
+                      <input
+                        type="number"
+                        min={1}
+                        max={365}
+                        value={customDurationValue}
+                        onChange={(e) => setCustomDurationValue(e.target.value)}
+                        className="px-3 py-2 rounded-xl bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs font-mono-num"
+                      />
+                      <select
+                        value={customDurationUnit}
+                        onChange={(e) => setCustomDurationUnit(e.target.value as EstimatedDurationUnit)}
+                        className="px-3 py-2 rounded-xl bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs"
+                      >
+                        <option value="MINUTES">Minutes</option>
+                        <option value="HOURS">Hours</option>
+                        <option value="DAYS">Days</option>
+                      </select>
+                    </>
+                  )}
+                </div>
+              )}
+              <div className="text-[11px] text-[#85839A] dark:text-[#A3A0BC]">
+                Resulting Deadline: <span className="font-mono-num font-semibold text-[#25243A] dark:text-[#F4F3FF]">{dueDate} {deadlineTime || '18:00'} IST</span>
+                {useEstimatedDuration && (
+                  <>
+                    {' '}· Est.{' '}
+                    <span className="font-semibold text-[#6652ED] dark:text-[#A89BFF]">
+                      {durationPreset === 'custom' ? `${customDurationValue} ${customDurationUnit.toLowerCase()}` : `${durationPreset} day(s)`}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
 
           {!editingTask && taskType === 'RECURRING' && (
             <RecurrenceScheduleFields

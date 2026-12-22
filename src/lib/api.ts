@@ -5,18 +5,30 @@ import type {
   BackupPreviewResponse,
   BackupRestoreResponse,
   Category,
+  ComplianceReportResponse,
   CustomRecurrenceUnit,
   DashboardKPIs,
   Department,
   EmployeeStats,
+  EstimatedDurationUnit,
   HeatmapDay,
   MonthlyRecurrenceMode,
   PerformanceChartPoint,
   RecurrenceFrequency,
   RecurrenceRuleStatus,
   RecurringRule,
+  ResponsibilityAuditLog,
+  ResponsibilityCycle,
+  ResponsibilityCycleView,
+  ResponsibilityDashboardSummary,
+  ResponsibilityFrequency,
+  ResponsibilityItem,
+  ResponsibilityMonthlyMode,
+  ResponsibilityPriority,
+  ResponsibilityView,
   RestoreMode,
   TaskComment,
+  TaskDeadlineExtensionRequest,
   TaskPriority,
   TaskStatus,
   TaskView,
@@ -381,6 +393,11 @@ export const api = {
     customIntervalDays?: number;
     endDate?: string;
     isLocked?: boolean;
+    deadlineTime?: string;
+    deadlineAt?: string;
+    estimatedDurationValue?: number;
+    estimatedDurationUnit?: EstimatedDurationUnit;
+    estimatedStartTime?: string;
   }) =>
     request<{ task: TaskView; rule?: RecurringRule }>('/api/tasks', {
       method: 'POST',
@@ -427,6 +444,7 @@ export const api = {
       comments: TaskComment[];
       activity: ActivityLog[];
       rule: RecurringRule | null;
+      extensionRequests?: TaskDeadlineExtensionRequest[];
     }>(`/api/tasks/${taskId}/details`),
 
   addTaskComment: (taskId: string, message: string) =>
@@ -627,6 +645,221 @@ export const api = {
     const disp = res.headers.get('content-disposition') || '';
     const match = disp.match(/filename="([^"]+)"/);
     const filename = match?.[1] || `workhub-safety-${safetyBackupId}.json`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  // --- TASK TIMELINE & DEADLINE EXTENSIONS ---
+  startWorkTask: (taskId: string) =>
+    request<{ task: TaskView; alreadyStarted: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/start-work`, {
+      method: 'POST',
+    }),
+
+  getTaskExtensionRequests: (taskId: string) =>
+    request<{
+      originalDeadlineAt: string | null;
+      currentDeadlineAt: string | null;
+      extensions: TaskDeadlineExtensionRequest[];
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/extension-requests`),
+
+  requestDeadlineExtension: (
+    taskId: string,
+    payload: {
+      requestedDeadlineDate: string;
+      requestedDeadlineTime: string;
+      reason: string;
+      attachment?: { filename: string; mimeType: string; contentBase64: string };
+    }
+  ) =>
+    request<{ extensionRequest: TaskDeadlineExtensionRequest }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/extension-requests`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  getAllDeadlineExtensions: (status = 'ALL') =>
+    request<{ requests: TaskDeadlineExtensionRequest[] }>(
+      `/api/deadline-extensions?status=${encodeURIComponent(status)}`
+    ),
+
+  reviewDeadlineExtension: (
+    requestId: string,
+    payload: { decision: 'APPROVE' | 'REJECT'; comment?: string }
+  ) =>
+    request<{ extensionRequest: TaskDeadlineExtensionRequest }>(
+      `/api/deadline-extensions/${encodeURIComponent(requestId)}/review`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  managerExtendTaskDeadline: (
+    taskId: string,
+    payload: { newDeadlineDate: string; newDeadlineTime: string; reason: string }
+  ) =>
+    request<{ task: TaskView; extensionEntry: TaskDeadlineExtensionRequest }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/extend-deadline`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  generateTaskReminders: () =>
+    request<{ notificationsCreated: number }>('/api/tasks/reminders/generate', { method: 'POST' }),
+
+  // --- EMPLOYEE RESPONSIBILITIES MANAGEMENT ---
+  getResponsibilityDashboard: () =>
+    request<{ summary: ResponsibilityDashboardSummary; todayDate: string }>('/api/responsibilities/dashboard'),
+
+  getResponsibilities: (params: Record<string, string | boolean | undefined> = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== '' && v !== false) qs.set(k, String(v));
+    });
+    return request<{ responsibilities: ResponsibilityView[] }>(`/api/responsibilities?${qs.toString()}`);
+  },
+
+  getResponsibilityReviewQueue: () =>
+    request<{ proposals: ResponsibilityView[] }>('/api/responsibilities/review-queue'),
+
+  createResponsibility: (payload: {
+    title: string;
+    description: string;
+    instructions: string;
+    departmentId: string;
+    categoryId: string;
+    employeeIds: string[];
+    frequency: ResponsibilityFrequency;
+    weekdays?: number[];
+    monthlyMode?: ResponsibilityMonthlyMode;
+    monthlyDay?: number;
+    customIntervalDays?: number;
+    deadlineTime: string;
+    isMandatory: boolean;
+    proofRequired: boolean;
+    priority: ResponsibilityPriority;
+    effectiveFrom: string;
+    effectiveUntil?: string;
+  }) =>
+    request<{ responsibility: ResponsibilityItem }>('/api/responsibilities', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createSelfAddedResponsibility: (payload: {
+    title: string;
+    description: string;
+    instructions: string;
+    categoryId: string;
+    frequency: ResponsibilityFrequency;
+    weekdays?: number[];
+    monthlyMode?: ResponsibilityMonthlyMode;
+    monthlyDay?: number;
+    customIntervalDays?: number;
+    deadlineTime: string;
+    isMandatory: boolean;
+    proofRequired: boolean;
+    priority: ResponsibilityPriority;
+    effectiveFrom: string;
+    effectiveUntil?: string;
+  }) =>
+    request<{ responsibility: ResponsibilityItem }>('/api/responsibilities/self-added', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateResponsibility: (id: string, payload: Record<string, unknown>) =>
+    request<{ responsibility: ResponsibilityItem }>(`/api/responsibilities/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deactivateResponsibility: (id: string) =>
+    request<{ responsibility: ResponsibilityItem }>(
+      `/api/responsibilities/${encodeURIComponent(id)}/deactivate`,
+      { method: 'POST' }
+    ),
+
+  reviewResponsibilityProposal: (
+    id: string,
+    payload: { decision: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES'; comment?: string }
+  ) =>
+    request<{ responsibility: ResponsibilityItem }>(
+      `/api/responsibilities/${encodeURIComponent(id)}/review-proposal`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  getResponsibilityCycles: (params: Record<string, string | number | undefined> = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    });
+    return request<{ cycles: ResponsibilityCycleView[]; todayDate: string }>(
+      `/api/responsibilities/cycles?${qs.toString()}`
+    );
+  },
+
+  getResponsibilityApprovalQueue: () =>
+    request<{ cycles: ResponsibilityCycleView[] }>('/api/responsibilities/approval-queue'),
+
+  generateResponsibilityCycles: () =>
+    request<{ createdCycles: number; markedOverdue: number; notificationsCreated: number }>(
+      '/api/responsibilities/cycles/generate',
+      { method: 'POST' }
+    ),
+
+  submitResponsibilityCycle: (
+    cycleId: string,
+    payload: {
+      completionNotes: string;
+      proof?: { filename: string; mimeType: string; contentBase64: string };
+    }
+  ) =>
+    request<{ cycle: ResponsibilityCycle }>(
+      `/api/responsibilities/cycles/${encodeURIComponent(cycleId)}/submit`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  reviewResponsibilityCycle: (
+    cycleId: string,
+    payload: { decision: 'APPROVE' | 'REJECT'; comment?: string }
+  ) =>
+    request<{ cycle: ResponsibilityCycle }>(
+      `/api/responsibilities/cycles/${encodeURIComponent(cycleId)}/review`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  getResponsibilityCompliance: (params: Record<string, string | number | undefined> = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== '') qs.set(k, String(v));
+    });
+    return request<{ report: ComplianceReportResponse }>(
+      `/api/responsibilities/compliance?${qs.toString()}`
+    );
+  },
+
+  getResponsibilityAuditLogs: (responsibilityId?: string) =>
+    request<{ logs: ResponsibilityAuditLog[] }>(
+      `/api/responsibilities/audit-logs${responsibilityId ? `?responsibilityId=${encodeURIComponent(responsibilityId)}` : ''}`
+    ),
+
+  downloadProofAttachment: async (attachmentId: string, fallbackName = 'proof-document') => {
+    const headers = new Headers();
+    if (authToken) headers.set('Authorization', `Bearer ${authToken}`);
+    const res = await fetch(
+      buildApiUrl(`/api/responsibilities/attachments/${encodeURIComponent(attachmentId)}/download`),
+      { headers, credentials: 'include' }
+    );
+    if (!res.ok) {
+      if (res.status === 401) unauthorizedHandler?.();
+      throw new ApiError('Unable to download proof document.', res.status);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('content-disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || fallbackName;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

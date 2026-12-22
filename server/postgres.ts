@@ -24,6 +24,13 @@ import {
   computeDiffOps,
   stripUndefined,
 } from './storeCore.ts';
+import {
+  applyExtendedDiffToPostgres,
+  assertExtensionTablesExist,
+  checkExtensionTablesExist,
+  readExtendedFromPostgres,
+} from './postgresExtended.ts';
+import type { WorkHubExtendedData } from '../src/types/workhub.ts';
 
 // Return PostgreSQL DATE (OID 1082) columns verbatim as 'YYYY-MM-DD' strings to prevent timezone shifts.
 types.setTypeParser(1082, (val: string) => val);
@@ -160,6 +167,33 @@ const EXTENDED_RECURRING_COLUMNS = [
   'custom_interval',
   'recurrence_status',
 ] as const;
+
+const taskTimelineColumnsCache = new WeakMap<object, boolean>();
+
+const TASK_TIMELINE_COLUMNS = [
+  'actual_start_at',
+  'estimated_duration_value',
+  'estimated_duration_unit',
+  'original_deadline_at',
+  'current_deadline_at',
+] as const;
+
+async function detectTaskTimelineColumns(q: PgQueryable, cacheKey?: object): Promise<boolean> {
+  if (cacheKey && taskTimelineColumnsCache.has(cacheKey)) {
+    return taskTimelineColumnsCache.get(cacheKey)!;
+  }
+  const res = await q.query<{ column_name?: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'tasks'`
+  );
+  const present = new Set(res.rows.map((r) => String(r.column_name ?? '').toLowerCase()));
+  const hasAll = TASK_TIMELINE_COLUMNS.every((col) => present.has(col));
+  if (cacheKey) {
+    taskTimelineColumnsCache.set(cacheKey, hasAll);
+  }
+  return hasAll;
+}
 
 async function detectExtendedRecurringColumns(q: PgQueryable, cacheKey?: object): Promise<boolean> {
   if (cacheKey && recurringExtendedColumnsCache.has(cacheKey)) {
@@ -615,6 +649,15 @@ function mapRowToDoc(collection: CollectionName | 'sessions', row: Record<string
           lastRolledOverDate: row.last_rolled_over_date ? toDateString(row.last_rolled_over_date) : undefined,
           completedAt: row.completed_at ? toIsoString(row.completed_at) : undefined,
           completedBy: row.completed_by ? String(row.completed_by) : undefined,
+          actualStartAt: row.actual_start_at ? toIsoString(row.actual_start_at) : undefined,
+          estimatedDurationValue:
+            row.estimated_duration_value !== null && row.estimated_duration_value !== undefined
+              ? Number(row.estimated_duration_value)
+              : undefined,
+          estimatedDurationUnit:
+            row.estimated_duration_unit ? String(row.estimated_duration_unit) : undefined,
+          originalDeadlineAt: row.original_deadline_at ? toIsoString(row.original_deadline_at) : undefined,
+          currentDeadlineAt: row.current_deadline_at ? toIsoString(row.current_deadline_at) : undefined,
           createdAt: toIsoString(row.created_at),
           updatedAt: toIsoString(row.updated_at),
         }),
@@ -732,6 +775,30 @@ const LIST_SQL: Record<CollectionName, string> = {
                   FROM notifications WHERE workspace_id = $1`,
 };
 
+const LIST_TASKS_TIMELINE_SQL = `SELECT t.task_id, t.workspace_id, t.title, t.description, t.assigned_to, t.created_by,
+                 t.category_id, t.priority, t.status, t.is_recurring, t.recurring_rule_id,
+                 ti.instance_id, t.frequency, t.is_locked, t.start_date, t.due_date,
+                 t.original_due_date, t.carried_forward_count, t.last_rolled_over_date,
+                 t.completed_at, t.completed_by,
+                 t.actual_start_at, t.estimated_duration_value, t.estimated_duration_unit,
+                 t.original_deadline_at, t.current_deadline_at,
+                 t.created_at, t.updated_at
+          FROM tasks t
+          LEFT JOIN task_instances ti ON ti.task_id = t.task_id
+          WHERE t.workspace_id = $1`;
+
+const GET_TASKS_TIMELINE_SQL = `SELECT t.task_id, t.workspace_id, t.title, t.description, t.assigned_to, t.created_by,
+                 t.category_id, t.priority, t.status, t.is_recurring, t.recurring_rule_id,
+                 ti.instance_id, t.frequency, t.is_locked, t.start_date, t.due_date,
+                 t.original_due_date, t.carried_forward_count, t.last_rolled_over_date,
+                 t.completed_at, t.completed_by,
+                 t.actual_start_at, t.estimated_duration_value, t.estimated_duration_unit,
+                 t.original_deadline_at, t.current_deadline_at,
+                 t.created_at, t.updated_at
+          FROM tasks t
+          LEFT JOIN task_instances ti ON ti.task_id = t.task_id
+          WHERE t.task_id = $1`;
+
 const LIST_RECURRING_EXTENDED_SQL = `SELECT rule_id, workspace_id, title, description, assigned_to, created_by, frequency,
                           weekdays, monthly_day, monthly_mode, monthly_week_ordinal, monthly_weekday,
                           custom_interval_days, custom_unit, custom_interval, start_date, end_date, priority,
@@ -802,7 +869,7 @@ export async function upsertDocumentWithClient(
   collection: CollectionName | 'sessions',
   id: string,
   data: Record<string, unknown>,
-  options?: { extendedRecurring?: boolean }
+  options?: { extendedRecurring?: boolean; taskTimelineColumns?: boolean }
 ): Promise<void> {
   const workspaceId = String(data.workspaceId || 'workhub_default');
 
@@ -1071,7 +1138,81 @@ export async function upsertDocumentWithClient(
       return;
     }
 
-    case 'tasks':
+    case 'tasks': {
+      const hasTimeline =
+        options?.taskTimelineColumns !== undefined
+          ? options.taskTimelineColumns
+          : await detectTaskTimelineColumns(client);
+      if (hasTimeline) {
+        await client.query(
+          `INSERT INTO tasks (
+             task_id, workspace_id, title, description, assigned_to, created_by,
+             category_id, priority, status, is_recurring, recurring_rule_id, frequency,
+             is_locked, start_date, due_date, original_due_date, carried_forward_count,
+             last_rolled_over_date, completed_at, completed_by,
+             actual_start_at, estimated_duration_value, estimated_duration_unit,
+             original_deadline_at, current_deadline_at,
+             created_at, updated_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+           ON CONFLICT (task_id) DO UPDATE SET
+             title = EXCLUDED.title,
+             description = EXCLUDED.description,
+             assigned_to = EXCLUDED.assigned_to,
+             category_id = EXCLUDED.category_id,
+             priority = EXCLUDED.priority,
+             status = EXCLUDED.status,
+             is_recurring = EXCLUDED.is_recurring,
+             recurring_rule_id = EXCLUDED.recurring_rule_id,
+             frequency = EXCLUDED.frequency,
+             is_locked = EXCLUDED.is_locked,
+             start_date = EXCLUDED.start_date,
+             due_date = EXCLUDED.due_date,
+             original_due_date = EXCLUDED.original_due_date,
+             carried_forward_count = EXCLUDED.carried_forward_count,
+             last_rolled_over_date = EXCLUDED.last_rolled_over_date,
+             completed_at = EXCLUDED.completed_at,
+             completed_by = EXCLUDED.completed_by,
+             actual_start_at = EXCLUDED.actual_start_at,
+             estimated_duration_value = EXCLUDED.estimated_duration_value,
+             estimated_duration_unit = EXCLUDED.estimated_duration_unit,
+             original_deadline_at = EXCLUDED.original_deadline_at,
+             current_deadline_at = EXCLUDED.current_deadline_at,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            id,
+            workspaceId,
+            String(data.title),
+            String(data.description ?? ''),
+            String(data.assignedTo),
+            String(data.createdBy),
+            String(data.categoryId),
+            String(data.priority),
+            String(data.status),
+            Boolean(data.isRecurring ?? false),
+            data.recurringRuleId ? String(data.recurringRuleId) : null,
+            String(data.frequency),
+            Boolean(data.isLocked ?? false),
+            String(data.startDate),
+            String(data.dueDate),
+            String(data.originalDueDate),
+            Number(data.carriedForwardCount ?? 0),
+            data.lastRolledOverDate ? String(data.lastRolledOverDate) : null,
+            data.completedAt ? String(data.completedAt) : null,
+            data.completedBy ? String(data.completedBy) : null,
+            data.actualStartAt ? String(data.actualStartAt) : null,
+            data.estimatedDurationValue !== undefined && data.estimatedDurationValue !== null
+              ? Number(data.estimatedDurationValue)
+              : null,
+            data.estimatedDurationUnit ? String(data.estimatedDurationUnit) : null,
+            data.originalDeadlineAt ? String(data.originalDeadlineAt) : null,
+            data.currentDeadlineAt ? String(data.currentDeadlineAt) : null,
+            String(data.createdAt ?? new Date().toISOString()),
+            String(data.updatedAt ?? new Date().toISOString()),
+          ]
+        );
+        return;
+      }
       await client.query(
         `INSERT INTO tasks (
            task_id, workspace_id, title, description, assigned_to, created_by,
@@ -1125,6 +1266,7 @@ export async function upsertDocumentWithClient(
         ]
       );
       return;
+    }
 
     case 'taskInstances':
       await client.query(
@@ -1328,6 +1470,11 @@ export function createPostgresDriver(options?: {
       const res = await q.query(hasExtended ? LIST_RECURRING_EXTENDED_SQL : LIST_SQL.recurringRules, [workspaceId]);
       return res.rows.map((r) => mapRowToDoc(collection, r));
     }
+    if (collection === 'tasks') {
+      const hasTimeline = await detectTaskTimelineColumns(q, cacheKey);
+      const res = await q.query(hasTimeline ? LIST_TASKS_TIMELINE_SQL : LIST_SQL.tasks, [workspaceId]);
+      return res.rows.map((r) => mapRowToDoc(collection, r));
+    }
     const res = await q.query(LIST_SQL[collection], [workspaceId]);
     return res.rows.map((r) => mapRowToDoc(collection, r));
   };
@@ -1357,6 +1504,12 @@ export function createPostgresDriver(options?: {
           if (res.rows.length === 0) return null;
           return mapRowToDoc(collection, res.rows[0]).data;
         }
+        if (collection === 'tasks') {
+          const hasTimeline = await detectTaskTimelineColumns(pool, pool);
+          const res = await pool.query(hasTimeline ? GET_TASKS_TIMELINE_SQL : GET_SQL.tasks, [id]);
+          if (res.rows.length === 0) return null;
+          return mapRowToDoc(collection, res.rows[0]).data;
+        }
         const res = await pool.query(GET_SQL[collection], [id]);
         if (res.rows.length === 0) return null;
         return mapRowToDoc(collection, res.rows[0]).data;
@@ -1375,7 +1528,9 @@ export function createPostgresDriver(options?: {
         const pool = getPool();
         const extendedRecurring =
           collection === 'recurringRules' ? await detectExtendedRecurringColumns(pool, pool) : undefined;
-        await upsertDocumentWithClient(pool, collection, id, data, { extendedRecurring });
+        const taskTimelineColumns =
+          collection === 'tasks' ? await detectTaskTimelineColumns(pool, pool) : undefined;
+        await upsertDocumentWithClient(pool, collection, id, data, { extendedRecurring, taskTimelineColumns });
       } catch (err) {
         if (err instanceof DatabaseConfigurationError) throw err;
         const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
@@ -1404,6 +1559,7 @@ export function createPostgresDriver(options?: {
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [workspaceId]);
 
         const extendedRecurring = await detectExtendedRecurringColumns(client, pool);
+        const taskTimelineColumns = await detectTaskTimelineColumns(client, pool);
         const rawCollections = {} as Record<CollectionName, StoredDoc[]>;
         for (const col of ALL_COLLECTIONS) {
           rawCollections[col] = await listCollectionWithQueryable(client, col, workspaceId, pool);
@@ -1431,7 +1587,10 @@ export function createPostgresDriver(options?: {
 
         for (const op of ops) {
           if (op.type === 'set' && op.data) {
-            await upsertDocumentWithClient(client, op.collection, op.id, op.data, { extendedRecurring });
+            await upsertDocumentWithClient(client, op.collection, op.id, op.data, {
+              extendedRecurring,
+              taskTimelineColumns,
+            });
           } else if (op.type === 'delete') {
             await client.query(DELETE_SQL[op.collection], [op.id]);
           }
@@ -1655,6 +1814,60 @@ export function createPostgresDriver(options?: {
         if (err instanceof DatabaseConfigurationError) throw err;
         const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
         throw new DatabaseUnavailableError(`PostgreSQL getSafetyBackup failed: ${msg}`, err);
+      }
+    },
+    async hasExtendedSchema(): Promise<{ taskTimelineColumns: boolean; extensionTables: boolean }> {
+      try {
+        const pool = getPool();
+        const [taskTimelineColumns, extensionTables] = await Promise.all([
+          detectTaskTimelineColumns(pool, pool),
+          checkExtensionTablesExist(pool),
+        ]);
+        return { taskTimelineColumns, extensionTables };
+      } catch (err) {
+        if (err instanceof DatabaseConfigurationError) throw err;
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL hasExtendedSchema failed: ${msg}`, err);
+      }
+    },
+    async readExtendedState(workspaceId: string): Promise<WorkHubExtendedData> {
+      try {
+        return await readExtendedFromPostgres(getPool(), workspaceId);
+      } catch (err) {
+        if (err instanceof DatabaseConfigurationError) throw err;
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL readExtendedState failed: ${msg}`, err);
+      }
+    },
+    async runTransactionalExtendedMutation<T>(
+      workspaceId: string,
+      fn: (ext: WorkHubExtendedData) => Promise<{ nextExt: WorkHubExtendedData; result: T }>
+    ): Promise<T> {
+      let client: PgPoolClient | null = null;
+      try {
+        client = await getPool().connect();
+        await assertExtensionTablesExist(client);
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${workspaceId}_ext`]);
+        const current = await readExtendedFromPostgres(client, workspaceId);
+        const beforeSnapshot = JSON.parse(JSON.stringify(current)) as WorkHubExtendedData;
+        const { nextExt, result } = await fn(current);
+        await applyExtendedDiffToPostgres(client, workspaceId, beforeSnapshot, nextExt);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        if (client) {
+          await client.query('ROLLBACK').catch(() => {});
+        }
+        if (err instanceof DatabaseConfigurationError || err instanceof DatabaseUnavailableError) {
+          throw err;
+        }
+        const msg = err instanceof Error ? sanitizeConnectionErrors(err.message) : 'Unknown PostgreSQL error';
+        throw new DatabaseUnavailableError(`PostgreSQL extended transaction failed: ${msg}`, err);
+      } finally {
+        if (client) {
+          client.release();
+        }
       }
     },
     async ping(workspaceId: string): Promise<void> {

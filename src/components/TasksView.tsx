@@ -13,7 +13,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import type { TaskPriority, TaskStatus, TaskView } from '../types/workhub';
-import { PriorityBadge, StatusBadge, TaskIndicators, UserAvatar } from './BadgeHelpers';
+import { DeadlineStatusBadge, PriorityBadge, StatusBadge, TaskIndicators, UserAvatar } from './BadgeHelpers';
 
 interface TasksViewProps {
   mode: 'my_tasks' | 'team_tasks';
@@ -26,12 +26,14 @@ interface TasksViewProps {
 
 const TABS = [
   { id: 'all', label: 'All Tasks' },
-  { id: 'today', label: 'Today' },
-  { id: 'upcoming', label: 'Upcoming' },
-  { id: 'pending', label: 'Pending' },
+  { id: 'not_started', label: 'Not Started' },
   { id: 'in_progress', label: 'In Progress' },
+  { id: 'due_today', label: 'Due Today' },
+  { id: 'due_soon', label: 'Due Soon' },
   { id: 'overdue', label: 'Overdue' },
   { id: 'completed', label: 'Completed' },
+  { id: 'completed_on_time', label: 'On Time' },
+  { id: 'completed_late', label: 'Completed Late' },
   { id: 'recurring', label: 'Recurring' },
   { id: 'one_time', label: 'One-Time' },
   { id: 'created_by_me', label: 'Created by Me' },
@@ -498,9 +500,19 @@ export const TasksView: React.FC<TasksViewProps> = ({
                       <td className="py-3 px-3 font-mono-num text-[11px] whitespace-nowrap">
                         {t.frequency.replace('_', ' ')}
                       </td>
-                      <td className="py-3 px-3 font-mono-num whitespace-nowrap">{t.dueDate}</td>
+                      <td className="py-3 px-3 font-mono-num whitespace-nowrap">
+                        <div>{t.dueDate}</div>
+                        {t.timeline?.estimatedDurationLabel && (
+                          <div className="text-[10px] text-[#85839A]">Est. {t.timeline.estimatedDurationLabel}</div>
+                        )}
+                      </td>
                       <td className="py-3 px-3">
-                        <StatusBadge status={t.status} isOverdue={t.isOverdue} />
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge status={t.status} isOverdue={t.isOverdue} />
+                          {t.deadlineStatus && t.deadlineStatus !== 'IN_PROGRESS' && t.deadlineStatus !== 'OVERDUE' && (
+                            <DeadlineStatusBadge status={t.deadlineStatus} />
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap text-[#85839A]">
                         {t.isRecurring ? 'Recurring' : 'One-Time'}

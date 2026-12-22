@@ -781,6 +781,14 @@ function createStatefulPgPoolHarness(): PgPoolLike & {
           return { rows: filtered as unknown as R[], rowCount: filtered.length };
         }
 
+        if (upper.includes('FROM INFORMATION_SCHEMA.COLUMNS')) {
+          return { rows: [] as unknown as R[], rowCount: 0 };
+        }
+
+        if (upper.includes('TO_REGCLASS(')) {
+          return { rows: [] as unknown as R[], rowCount: 0 };
+        }
+
         throw new Error(`Unhandled SQL in test PG harness: ${sql}`);
       };
 

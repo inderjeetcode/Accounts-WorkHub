@@ -6,8 +6,10 @@ import type {
   SafetyBackupSummary,
   UserProfile,
   UserSecret,
+  WorkHubExtendedData,
   WorkspaceSettings,
 } from '../src/types/workhub.ts';
+import { createEmptyExtendedData } from './responsibilities.ts';
 import {
   DEFAULT_WORKSPACE_ID,
   DatabaseConfigurationError,
@@ -98,6 +100,15 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
   const sessions = new Map<string, Record<string, unknown>>();
   const safetyBackups = new Map<string, SafetyBackupStorageEntry & { workspaceId: string }>();
   const backupHistory: Array<BackupHistoryRecord & { workspaceId: string }> = [];
+  const extendedByWorkspace = new Map<string, WorkHubExtendedData>();
+  const getExt = (ws: string): WorkHubExtendedData => {
+    let entry = extendedByWorkspace.get(ws);
+    if (!entry) {
+      entry = createEmptyExtendedData();
+      extendedByWorkspace.set(ws, entry);
+    }
+    return entry;
+  };
 
   const getMapFor = (collection: CollectionName | 'sessions') =>
     collection === 'sessions' ? sessions : store[collection];
@@ -233,6 +244,27 @@ export function createInMemoryFirestoreDriver(): FirestoreStoreDriver & {
       if (!found || found.workspaceId !== workspaceId) return null;
       const { workspaceId: _ws, payloadJson, ...summary } = found;
       return { summary: { ...summary }, payloadJson };
+    },
+    async hasExtendedSchema(): Promise<{ taskTimelineColumns: boolean; extensionTables: boolean }> {
+      return { taskTimelineColumns: true, extensionTables: true };
+    },
+    async readExtendedState(workspaceId: string): Promise<WorkHubExtendedData> {
+      return JSON.parse(JSON.stringify(getExt(workspaceId))) as WorkHubExtendedData;
+    },
+    async runTransactionalExtendedMutation<T>(
+      workspaceId: string,
+      fn: (ext: WorkHubExtendedData) => Promise<{ nextExt: WorkHubExtendedData; result: T }>
+    ): Promise<T> {
+      let result!: T;
+      const run = txLock.then(async () => {
+        const snapshot = JSON.parse(JSON.stringify(getExt(workspaceId))) as WorkHubExtendedData;
+        const out = await fn(snapshot);
+        result = out.result;
+        extendedByWorkspace.set(workspaceId, JSON.parse(JSON.stringify(out.nextExt)) as WorkHubExtendedData);
+      });
+      txLock = run.catch(() => {});
+      await run;
+      return result;
     },
     async ping(): Promise<void> {
       // No-op healthy in test memory driver
@@ -508,6 +540,45 @@ export async function getWorkspaceSafetyBackup(
       return null;
     }
     return activeDriver.getSafetyBackup(workspaceId, safetyBackupId);
+  });
+}
+
+export async function getExtendedSchemaStatus(
+  workspaceId = activeWorkspaceId
+): Promise<{ taskTimelineColumns: boolean; extensionTables: boolean }> {
+  return runDbOp('getExtendedSchemaStatus', async () => {
+    if (!activeDriver.hasExtendedSchema) {
+      return { taskTimelineColumns: false, extensionTables: false };
+    }
+    return activeDriver.hasExtendedSchema(workspaceId);
+  });
+}
+
+export async function readExtendedDb(
+  workspaceId = activeWorkspaceId
+): Promise<WorkHubExtendedData> {
+  return runDbOp('readExtendedDb', async () => {
+    if (!activeDriver.readExtendedState) {
+      return createEmptyExtendedData();
+    }
+    return activeDriver.readExtendedState(workspaceId);
+  });
+}
+
+export async function mutateExtendedDb<T>(
+  mutator: (ext: WorkHubExtendedData) => T | Promise<T>,
+  workspaceId = activeWorkspaceId
+): Promise<T> {
+  return runDbOp('mutateExtendedDb', async () => {
+    if (!activeDriver.runTransactionalExtendedMutation) {
+      throw new DatabaseConfigurationError(
+        'Active database driver does not support Responsibilities and Deadline Extension mutations.'
+      );
+    }
+    return activeDriver.runTransactionalExtendedMutation(workspaceId, async (ext) => {
+      const result = await mutator(ext);
+      return { nextExt: ext, result };
+    });
   });
 }
 

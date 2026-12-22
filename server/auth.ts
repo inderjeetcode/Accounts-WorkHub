@@ -248,6 +248,13 @@ export function verifyCsrfForCookieMutations(req: Request, res: Response, next: 
     next();
     return;
   }
+  // Server-to-server scheduled trigger uses x-scheduler-secret (fail-closed inside route handler).
+  // Mounted under app.use('/api', ...), so req.path is '/responsibilities/cycles/generate-scheduled'.
+  const requestPathname = (req.originalUrl || req.url || '').split('?')[0];
+  if (requestPathname === '/api/responsibilities/cycles/generate-scheduled') {
+    next();
+    return;
+  }
   // Require custom header or same-origin host check for cookie-authenticated mutations
   const requestedWith = req.headers['x-requested-with'];
   const origin = req.headers.origin;

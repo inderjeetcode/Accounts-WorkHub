@@ -1,13 +1,17 @@
 import React, { useState } from 'react';
 import {
+  Award,
   BarChart3,
   Bell,
+  CalendarClock,
   CalendarDays,
   CheckCheck,
   CheckSquare,
   ChevronDown,
+  ClipboardCheck,
   FileSpreadsheet,
   HelpCircle,
+  History,
   Kanban,
   LayoutDashboard,
   LogOut,
@@ -17,6 +21,7 @@ import {
   Repeat,
   Search,
   Settings,
+  ShieldCheck,
   Sun,
   UserPlus,
   Users,
@@ -32,6 +37,12 @@ export type NavPageId =
   | 'calendar'
   | 'kanban'
   | 'recurring'
+  | 'deadline_extensions'
+  | 'responsibilities'
+  | 'responsibility_reviews'
+  | 'responsibility_approvals'
+  | 'responsibility_compliance'
+  | 'responsibility_history'
   | 'employees'
   | 'mis'
   | 'reports'
@@ -86,6 +97,12 @@ export const Layout: React.FC<LayoutProps> = ({
         { id: 'calendar', label: 'Calendar', icon: <CalendarDays className="w-4 h-4" /> },
         { id: 'kanban', label: 'Kanban Board', icon: <Kanban className="w-4 h-4" /> },
         { id: 'recurring', label: 'Recurring Tasks', icon: <Repeat className="w-4 h-4" /> },
+        { id: 'deadline_extensions', label: 'Extension Requests', icon: <CalendarClock className="w-4 h-4" /> },
+        { id: 'responsibilities', label: 'Responsibilities', icon: <ShieldCheck className="w-4 h-4" /> },
+        { id: 'responsibility_reviews', label: 'Review Queue', icon: <ClipboardCheck className="w-4 h-4" /> },
+        { id: 'responsibility_approvals', label: 'Approval Queue', icon: <CheckCheck className="w-4 h-4" /> },
+        { id: 'responsibility_compliance', label: 'Compliance', icon: <Award className="w-4 h-4" /> },
+        { id: 'responsibility_history', label: 'Audit History', icon: <History className="w-4 h-4" /> },
         { id: 'employees', label: 'Employees', icon: <Users className="w-4 h-4" /> },
         { id: 'mis', label: 'Performance MIS', icon: <BarChart3 className="w-4 h-4" /> },
         { id: 'reports', label: 'Reports', icon: <FileSpreadsheet className="w-4 h-4" /> },
@@ -104,6 +121,9 @@ export const Layout: React.FC<LayoutProps> = ({
         { id: 'calendar', label: 'Calendar', icon: <CalendarDays className="w-4 h-4" /> },
         { id: 'kanban', label: 'Kanban Board', icon: <Kanban className="w-4 h-4" /> },
         { id: 'recurring', label: 'Recurring Tasks', icon: <Repeat className="w-4 h-4" /> },
+        { id: 'responsibilities', label: 'My Responsibilities', icon: <ShieldCheck className="w-4 h-4" /> },
+        { id: 'responsibility_compliance', label: 'My Compliance', icon: <Award className="w-4 h-4" /> },
+        { id: 'responsibility_history', label: 'Audit History', icon: <History className="w-4 h-4" /> },
         { id: 'mis', label: 'My Performance', icon: <BarChart3 className="w-4 h-4" /> },
         {
           id: 'notifications',

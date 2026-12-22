@@ -147,3 +147,66 @@ export const TaskIndicators: React.FC<{
     </span>
   );
 };
+
+export function formatDurationCompact(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—';
+  const abs = Math.abs(ms);
+  const mins = Math.floor(abs / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ${mins % 60}m`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ${hrs % 24}h`;
+}
+
+export const DeadlineStatusBadge: React.FC<{
+  status?:
+    | 'NOT_STARTED'
+    | 'IN_PROGRESS'
+    | 'DUE_TODAY'
+    | 'DUE_SOON'
+    | 'OVERDUE'
+    | 'COMPLETED_ON_TIME'
+    | 'COMPLETED_LATE';
+}> = ({ status }) => {
+  if (!status) return null;
+  const cfgMap: Record<NonNullable<typeof status>, { cls: string; label: string }> = {
+    NOT_STARTED: {
+      cls: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800/70 dark:text-slate-300 dark:border-slate-700',
+      label: 'Not Started',
+    },
+    IN_PROGRESS: {
+      cls: 'bg-[#F5F2FF] text-[#6652ED] border-[#6652ED]/20 dark:bg-[#26233D] dark:text-[#A89BFF] dark:border-[#6652ED]/30',
+      label: 'In Progress',
+    },
+    DUE_TODAY: {
+      cls: 'bg-amber-50 text-amber-700 border-amber-200/80 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/50',
+      label: 'Due Today',
+    },
+    DUE_SOON: {
+      cls: 'bg-sky-50 text-sky-700 border-sky-200/80 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/50',
+      label: 'Due Soon',
+    },
+    OVERDUE: {
+      cls: 'bg-red-50 text-red-700 border-red-200/80 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800/50',
+      label: 'Overdue',
+    },
+    COMPLETED_ON_TIME: {
+      cls: 'bg-emerald-50 text-emerald-700 border-emerald-200/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/50',
+      label: 'On Time',
+    },
+    COMPLETED_LATE: {
+      cls: 'bg-rose-50 text-rose-700 border-rose-200/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/50',
+      label: 'Completed Late',
+    },
+  };
+  const cfg = cfgMap[status];
+  return (
+    <span
+      className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0 ${cfg.cls}`}
+    >
+      {cfg.label}
+    </span>
+  );
+};
+

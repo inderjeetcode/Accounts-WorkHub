@@ -12,6 +12,7 @@ import type {
   UserProfile,
   UserRole,
   UserSecret,
+  WorkHubExtendedData,
   WorkspaceSettings,
 } from '../src/types/workhub.ts';
 import { DEFAULT_TIMEZONE } from './dateUtils.ts';
@@ -232,6 +233,12 @@ export interface WorkHubStoreDriver {
     workspaceId: string,
     safetyBackupId: string
   ): Promise<{ summary: SafetyBackupSummary; payloadJson: string } | null>;
+  hasExtendedSchema?(workspaceId: string): Promise<{ taskTimelineColumns: boolean; extensionTables: boolean }>;
+  readExtendedState?(workspaceId: string): Promise<WorkHubExtendedData>;
+  runTransactionalExtendedMutation?<T>(
+    workspaceId: string,
+    fn: (ext: WorkHubExtendedData) => Promise<{ nextExt: WorkHubExtendedData; result: T }>
+  ): Promise<T>;
   ping(workspaceId: string): Promise<void>;
 }
 
