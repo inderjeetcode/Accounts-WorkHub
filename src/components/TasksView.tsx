@@ -1,17 +1,36 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpDown,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  ListChecks,
   Lock,
   Plus,
   Search,
   Unlock,
+  X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
+import {
+  type AppliedDateFilter,
+  DATE_BASIS_OPTIONS,
+  type DateQuickPreset,
+  QUICK_DATE_PRESETS,
+  type TaskDateBasis,
+  WORKHUB_TIMEZONE,
+  computeTaskSummaryCounts,
+  filterTasksByDateRange,
+  formatAppliedDateLabel,
+  hasActiveDateFilter,
+  resolveQuickPresetRange,
+  validateDateRangeInput,
+} from '../lib/taskDateFilter';
 import type { TaskPriority, TaskStatus, TaskView } from '../types/workhub';
 import { DeadlineStatusBadge, PriorityBadge, StatusBadge, TaskIndicators, UserAvatar } from './BadgeHelpers';
 
@@ -69,6 +88,16 @@ export const TasksView: React.FC<TasksViewProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
 
+  // My Tasks Date Range Filter state (frontend-only using existing API data & Asia/Kolkata timezone)
+  const [draftFromDate, setDraftFromDate] = useState('');
+  const [draftToDate, setDraftToDate] = useState('');
+  const [draftDateBasis, setDraftDateBasis] = useState<TaskDateBasis>('task_date');
+  const [dateFilterError, setDateFilterError] = useState<string | null>(null);
+  const [appliedDateFilter, setAppliedDateFilter] = useState<AppliedDateFilter | null>(null);
+
+  const isMyTasks = mode === 'my_tasks';
+  const dateFilterActive = isMyTasks && hasActiveDateFilter(appliedDateFilter);
+
   const effectiveSearch = search || globalSearch;
 
   const loadTasks = useCallback(async () => {
@@ -109,10 +138,70 @@ export const TasksView: React.FC<TasksViewProps> = ({
     loadTasks();
   }, [loadTasks, refreshSignal]);
 
+  const handleApplyDateFilter = () => {
+    const fromVal = draftFromDate.trim();
+    const toVal = draftToDate.trim();
+    if (!fromVal && !toVal) {
+      setDateFilterError('Select a From Date, To Date, or choose a quick filter.');
+      return;
+    }
+    const validationErr = validateDateRangeInput(fromVal, toVal);
+    if (validationErr) {
+      setDateFilterError(validationErr);
+      return;
+    }
+    setDateFilterError(null);
+    setAppliedDateFilter({
+      fromDate: fromVal,
+      toDate: toVal,
+      basis: draftDateBasis,
+      preset: 'custom',
+    });
+    setPage(1);
+  };
+
+  const handleQuickDatePreset = (preset: DateQuickPreset) => {
+    const range = resolveQuickPresetRange(preset, WORKHUB_TIMEZONE);
+    setDraftFromDate(range.fromDate);
+    setDraftToDate(range.toDate);
+    setDateFilterError(null);
+    setAppliedDateFilter({
+      fromDate: range.fromDate,
+      toDate: range.toDate,
+      basis: draftDateBasis,
+      preset,
+    });
+    setPage(1);
+  };
+
+  const handleDateBasisChange = (nextBasis: TaskDateBasis) => {
+    setDraftDateBasis(nextBasis);
+    setAppliedDateFilter((prev) => (prev ? { ...prev, basis: nextBasis } : prev));
+    setPage(1);
+  };
+
+  const handleClearDateFilter = () => {
+    setDraftFromDate('');
+    setDraftToDate('');
+    setDateFilterError(null);
+    setAppliedDateFilter(null);
+    setPage(1);
+  };
+
+  const dateFilteredTasks = useMemo(() => {
+    if (!isMyTasks) return tasks;
+    return filterTasksByDateRange(tasks, appliedDateFilter, WORKHUB_TIMEZONE);
+  }, [isMyTasks, tasks, appliedDateFilter]);
+
+  const dateSummaryCounts = useMemo(
+    () => computeTaskSummaryCounts(dateFilteredTasks),
+    [dateFilteredTasks]
+  );
+
   const sortedTasks = useMemo(() => {
     const rank: Record<TaskPriority, number> = { URGENT: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
     const statusRank: Record<TaskStatus, number> = { TO_DO: 0, IN_PROGRESS: 1, COMPLETED: 2 };
-    return [...tasks].sort((a, b) => {
+    return [...dateFilteredTasks].sort((a, b) => {
       let cmp = 0;
       if (sortBy === 'priority') {
         cmp = rank[a.priority] - rank[b.priority];
@@ -126,7 +215,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
       }
       return sortDir === 'asc' ? cmp : -cmp;
     });
-  }, [tasks, sortBy, sortDir]);
+  }, [dateFilteredTasks, sortBy, sortDir]);
 
   const totalPages = Math.max(1, Math.ceil(sortedTasks.length / pageSize));
   const pagedTasks = sortedTasks.slice((page - 1) * pageSize, page * pageSize);
@@ -209,6 +298,207 @@ export const TasksView: React.FC<TasksViewProps> = ({
           Add Task
         </button>
       </div>
+
+      {/* Date Range Filter Section (My Tasks only) */}
+      {isMyTasks && (
+        <div className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-2xl p-4 space-y-3.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#25243A] dark:text-[#F4F3FF]">
+                <Calendar className="w-4 h-4 text-[#6652ED]" />
+                Date Filter
+              </div>
+              <span className="text-[11px] text-[#85839A] dark:text-[#A3A0BC]">
+                (Asia/Kolkata · Inclusive range)
+              </span>
+              {dateFilterActive && appliedDateFilter && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-[#F5F2FF] dark:bg-[#26233D] border border-[#6652ED]/25 text-[11px] font-semibold text-[#6652ED] dark:text-[#B3A7FF]">
+                  {DATE_BASIS_OPTIONS.find((o) => o.value === appliedDateFilter.basis)?.label}:{' '}
+                  {formatAppliedDateLabel(appliedDateFilter)}
+                  <button
+                    type="button"
+                    onClick={handleClearDateFilter}
+                    aria-label="Clear applied date filter"
+                    className="hover:text-[#5142B9] dark:hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+            </div>
+
+            {/* Quick Date Filters */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {QUICK_DATE_PRESETS.map((preset) => {
+                const active = dateFilterActive && appliedDateFilter?.preset === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleQuickDatePreset(preset.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-[#6652ED] text-white border-[#6652ED]'
+                        : 'bg-[#FAF9FF] dark:bg-[#11101C] border-[#EAE7F7] dark:border-[#2E2B48] text-[#54526D] dark:text-[#B3B0CA] hover:bg-[#F5F2FF] dark:hover:bg-[#26233D]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+            <div className="lg:col-span-3">
+              <label
+                htmlFor="my-tasks-date-basis"
+                className="block text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC] mb-1"
+              >
+                Filter By Date Field
+              </label>
+              <select
+                id="my-tasks-date-basis"
+                value={draftDateBasis}
+                onChange={(e) => handleDateBasisChange(e.target.value as TaskDateBasis)}
+                className="w-full px-3 py-2 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs focus:outline-none focus:ring-2 focus:ring-[#6652ED]/25"
+              >
+                {DATE_BASIS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label} ({opt.hint})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="lg:col-span-3">
+              <label
+                htmlFor="my-tasks-from-date"
+                className="block text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC] mb-1"
+              >
+                From Date
+              </label>
+              <input
+                id="my-tasks-from-date"
+                type="date"
+                value={draftFromDate}
+                onChange={(e) => {
+                  setDraftFromDate(e.target.value);
+                  setDateFilterError(null);
+                }}
+                className="w-full px-3 py-2 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs font-mono-num focus:outline-none focus:ring-2 focus:ring-[#6652ED]/25"
+              />
+            </div>
+
+            <div className="lg:col-span-3">
+              <label
+                htmlFor="my-tasks-to-date"
+                className="block text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC] mb-1"
+              >
+                To Date
+              </label>
+              <input
+                id="my-tasks-to-date"
+                type="date"
+                value={draftToDate}
+                onChange={(e) => {
+                  setDraftToDate(e.target.value);
+                  setDateFilterError(null);
+                }}
+                className="w-full px-3 py-2 rounded-xl bg-[#FAF9FF] dark:bg-[#11101C] border border-[#EAE7F7] dark:border-[#2E2B48] text-xs font-mono-num focus:outline-none focus:ring-2 focus:ring-[#6652ED]/25"
+              />
+            </div>
+
+            <div className="lg:col-span-3 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleApplyDateFilter}
+                className="flex-1 px-3.5 py-2 rounded-xl bg-[#6652ED] hover:bg-[#5142B9] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+              >
+                Apply Filter
+              </button>
+              <button
+                type="button"
+                onClick={handleClearDateFilter}
+                disabled={!draftFromDate && !draftToDate && !dateFilterActive}
+                className="px-3.5 py-2 rounded-xl border border-[#EAE7F7] dark:border-[#2E2B48] bg-white dark:bg-[#1C1A2E] hover:bg-[#F5F2FF] dark:hover:bg-[#26233D] disabled:opacity-45 text-xs font-semibold text-[#54526D] dark:text-[#B3B0CA] transition-colors whitespace-nowrap"
+              >
+                Clear Filter
+              </button>
+            </div>
+          </div>
+
+          {dateFilterError && (
+            <div className="px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 text-xs text-red-700 dark:text-red-300">
+              {dateFilterError}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Dynamic Date Filter Summary Cards (My Tasks only when date filter is applied) */}
+      {dateFilterActive && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-2xl p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC]">
+                Total Tasks
+              </div>
+              <div className="font-mono-num text-2xl font-bold text-[#25243A] dark:text-[#F4F3FF] mt-0.5">
+                {dateSummaryCounts.total}
+              </div>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-[#F5F2FF] dark:bg-[#26233D] text-[#6652ED] dark:text-[#B3A7FF] flex items-center justify-center shrink-0">
+              <ListChecks className="w-4 h-4" />
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-2xl p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC]">
+                Pending Tasks
+              </div>
+              <div className="font-mono-num text-2xl font-bold text-amber-600 dark:text-amber-400 mt-0.5">
+                {dateSummaryCounts.pending}
+              </div>
+              <div className="text-[10px] text-[#85839A] dark:text-[#A3A0BC] font-mono-num">
+                {dateSummaryCounts.toDo} To Do · {dateSummaryCounts.inProgress} In Progress
+              </div>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <Clock className="w-4 h-4" />
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-2xl p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC]">
+                Completed Tasks
+              </div>
+              <div className="font-mono-num text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                {dateSummaryCounts.completed}
+              </div>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4" />
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#1C1A2E] border border-[#EAE7F7] dark:border-[#2E2B48] rounded-2xl p-4 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-[11px] font-semibold text-[#85839A] dark:text-[#A3A0BC]">
+                Overdue Tasks
+              </div>
+              <div className="font-mono-num text-2xl font-bold text-red-600 dark:text-red-400 mt-0.5">
+                {dateSummaryCounts.overdue}
+              </div>
+            </div>
+            <div className="w-9 h-9 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+              <AlertCircle className="w-4 h-4" />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 11 Status / Lifecycle Tabs */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -378,18 +668,34 @@ export const TasksView: React.FC<TasksViewProps> = ({
           </div>
         ) : sortedTasks.length === 0 ? (
           <div className="p-12 text-center">
-            <p className="text-sm font-semibold mb-1">No matching tasks found</p>
-            <p className="text-xs text-[#85839A] mb-4">
-              Try clearing your filters or create a new task.
+            <p className="text-sm font-semibold mb-1">
+              {dateFilterActive ? 'No tasks found for the selected date range' : 'No matching tasks found'}
             </p>
-            <button
-              type="button"
-              onClick={onOpenAddTask}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6652ED] text-white text-xs font-semibold"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Task
-            </button>
+            <p className="text-xs text-[#85839A] mb-4">
+              {dateFilterActive && appliedDateFilter
+                ? `No tasks match ${DATE_BASIS_OPTIONS.find((o) => o.value === appliedDateFilter.basis)?.label}: ${formatAppliedDateLabel(appliedDateFilter)} with your current filters.`
+                : 'Try clearing your filters or create a new task.'}
+            </p>
+            <div className="inline-flex flex-wrap items-center justify-center gap-2">
+              {dateFilterActive && (
+                <button
+                  type="button"
+                  onClick={handleClearDateFilter}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[#EAE7F7] dark:border-[#2E2B48] text-xs font-semibold text-[#54526D] dark:text-[#B3B0CA] hover:bg-[#F5F2FF] dark:hover:bg-[#26233D]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Clear Date Filter
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenAddTask}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6652ED] text-white text-xs font-semibold"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add Task
+              </button>
+            </div>
           </div>
         ) : (
           <>
